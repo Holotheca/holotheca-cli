@@ -47,4 +47,9 @@ pub fn build(b: *std.Build) void {
     run_cmd.step.dependOn(b.getInstallStep());
     const run_step = b.step("run", "Run holotheca (no args: prints usage)");
     run_step.dependOn(&run_cmd.step);
+
+    // Smoke test: the binary links and starts. End-to-end lives in holotheca-conformance.
+    const smoke = b.addRunArtifact(exe);
+    const test_step = b.step("test", "Smoke: binary starts and prints usage");
+    test_step.dependOn(&smoke.step);
 }
