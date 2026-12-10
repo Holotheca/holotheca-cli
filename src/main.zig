@@ -24,6 +24,8 @@ extern fn holo_registry_unit_driver(registry: ?*anyopaque) ?[*:0]const u8;
 extern fn holo_registry_unit_generation(registry: ?*anyopaque) ?[*:0]const u8;
 extern fn holo_unit_switch(unit_root: [*:0]const u8, generation: [*:0]const u8, error_out: [*]u8, error_len: usize) c_int;
 extern fn holo_unit_verify(unit_root: [*:0]const u8, out_checked: *usize, error_out: [*]u8, error_len: usize) c_int;
+extern fn holo_unit_pack(unit_root: [*:0]const u8, out_path: [*:0]const u8, error_out: [*]u8, error_len: usize) c_int;
+extern fn holo_unit_unpack(holo_path: [*:0]const u8, dest_dir: [*:0]const u8, error_out: [*]u8, error_len: usize) c_int;
 extern fn holo_registry_plugin_id(registry: ?*anyopaque, index: c_int) ?[*:0]const u8;
 extern fn holo_registry_plugin_kind(registry: ?*anyopaque, index: c_int) ?[*:0]const u8;
 extern fn holo_registry_plugin_capability_count(registry: ?*anyopaque, index: c_int) usize;
@@ -71,6 +73,8 @@ fn usage() void {
         \\  holotheca inspect <plugin.dll>
         \\  holotheca switch <unit-root> <generation>
         \\  holotheca verify <unit-root>
+        \\  holotheca pack <unit-root> <out.holo>
+        \\  holotheca unpack <file.holo> <dest-dir>
         \\  holotheca plugins <plugin.dll>...
         \\  holotheca query <plugin.dll> <unit-root> <json-request>
         \\
@@ -438,6 +442,36 @@ fn cmdVerify(args: []const [:0]const u8) bool {
     return true;
 }
 
+fn cmdPack(args: []const [:0]const u8) bool {
+    if (args.len < 4) {
+        usage();
+        return false;
+    }
+    var error_buf: [1024]u8 = undefined;
+    const rc = holo_unit_pack(args[2].ptr, args[3].ptr, &error_buf, error_buf.len);
+    if (rc != 0) {
+        std.debug.print("pack failed ({d}): {s}\n", .{ rc, std.mem.sliceTo(&error_buf, 0) });
+        return false;
+    }
+    emitResponse("{\"packed\":true}");
+    return true;
+}
+
+fn cmdUnpack(args: []const [:0]const u8) bool {
+    if (args.len < 4) {
+        usage();
+        return false;
+    }
+    var error_buf: [1024]u8 = undefined;
+    const rc = holo_unit_unpack(args[2].ptr, args[3].ptr, &error_buf, error_buf.len);
+    if (rc != 0) {
+        std.debug.print("unpack failed ({d}): {s}\n", .{ rc, std.mem.sliceTo(&error_buf, 0) });
+        return false;
+    }
+    emitResponse("{\"unpacked\":true}");
+    return true;
+}
+
 fn cmdSwitch(args: []const [:0]const u8) bool {
     if (args.len < 4) {
         usage();
@@ -485,6 +519,10 @@ pub fn main(init: std.process.Init) !void {
         cmdSwitch(items)
     else if (std.mem.eql(u8, command, "verify"))
         cmdVerify(items)
+    else if (std.mem.eql(u8, command, "pack"))
+        cmdPack(items)
+    else if (std.mem.eql(u8, command, "unpack"))
+        cmdUnpack(items)
     else if (std.mem.eql(u8, command, "plugins"))
         cmdPlugins(items)
     else if (std.mem.eql(u8, command, "query"))
