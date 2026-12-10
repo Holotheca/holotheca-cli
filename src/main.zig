@@ -26,6 +26,8 @@ extern fn holo_registry_plugin_kind(registry: ?*anyopaque, index: c_int) ?[*:0]c
 extern fn holo_registry_plugin_capability_count(registry: ?*anyopaque, index: c_int) usize;
 extern fn holo_registry_plugin_capability(registry: ?*anyopaque, index: c_int, capability_index: usize) ?[*:0]const u8;
 extern fn holo_registry_plugin_observed_verified(registry: ?*anyopaque, index: c_int) c_int;
+extern fn holo_validate_plugin_manifest_file(path: [*:0]const u8, error_out: [*]u8, error_len: usize) c_int;
+extern fn holo_validate_unit_manifest_file(path: [*:0]const u8, error_out: [*]u8, error_len: usize) c_int;
 
 // Responses go to stdout (pipeable); diagnostics stay on stderr.
 var g_io: std.Io = undefined;
@@ -60,6 +62,7 @@ fn usage() void {
         \\  holotheca demo <unit-root> <paged.dll> <text.dll>
         \\  holotheca unit <unit-root> <plugin.dll>...
         \\  holotheca health <unit-root> <plugin.dll>...
+        \\  holotheca validate <plugin|unit> <manifest.json>
         \\  holotheca plugins <plugin.dll>...
         \\  holotheca query <plugin.dll> <unit-root> <json-request>
         \\
@@ -184,6 +187,33 @@ fn cmdQuery(args: []const [:0]const u8) bool {
     _ = holo_registry_set_unit_root(registry, args[3].ptr);
     if (!load(registry, args[2])) return false;
     return call(registry, 0, args[4]);
+}
+
+fn cmdValidate(args: []const [:0]const u8) bool {
+    if (args.len < 4) {
+        usage();
+        return false;
+    }
+    const kind = std.mem.span(args[2].ptr);
+    const path = args[3];
+    var error_buf: [1024]u8 = undefined;
+
+    var rc: c_int = 0;
+    if (std.mem.eql(u8, kind, "plugin")) {
+        rc = holo_validate_plugin_manifest_file(path.ptr, &error_buf, error_buf.len);
+    } else if (std.mem.eql(u8, kind, "unit")) {
+        rc = holo_validate_unit_manifest_file(path.ptr, &error_buf, error_buf.len);
+    } else {
+        std.debug.print("validate: kind must be 'plugin' or 'unit'\n", .{});
+        return false;
+    }
+
+    if (rc != 0) {
+        std.debug.print("invalid ({d}): {s}\n", .{ rc, std.mem.sliceTo(&error_buf, 0) });
+        return false;
+    }
+    emitResponse("{\"ok\":true}");
+    return true;
 }
 
 fn cmdHealth(args: []const [:0]const u8) bool {
@@ -314,6 +344,8 @@ pub fn main(init: std.process.Init) !void {
         cmdUnit(items)
     else if (std.mem.eql(u8, command, "health"))
         cmdHealth(items)
+    else if (std.mem.eql(u8, command, "validate"))
+        cmdValidate(items)
     else if (std.mem.eql(u8, command, "plugins"))
         cmdPlugins(items)
     else if (std.mem.eql(u8, command, "query"))
