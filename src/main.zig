@@ -22,13 +22,36 @@ extern fn holo_registry_open_unit(registry: ?*anyopaque, unit_root: [*:0]const u
 extern fn holo_registry_unit_id(registry: ?*anyopaque) ?[*:0]const u8;
 extern fn holo_registry_unit_driver(registry: ?*anyopaque) ?[*:0]const u8;
 extern fn holo_registry_plugin_id(registry: ?*anyopaque, index: c_int) ?[*:0]const u8;
+extern fn holo_registry_plugin_kind(registry: ?*anyopaque, index: c_int) ?[*:0]const u8;
+extern fn holo_registry_plugin_capability_count(registry: ?*anyopaque, index: c_int) usize;
+extern fn holo_registry_plugin_capability(registry: ?*anyopaque, index: c_int, capability_index: usize) ?[*:0]const u8;
+extern fn holo_registry_plugin_observed_verified(registry: ?*anyopaque, index: c_int) c_int;
 
 // Responses go to stdout (pipeable); diagnostics stay on stderr.
 var g_io: std.Io = undefined;
 
-fn emitResponse(text: []const u8) void {
+fn emitRaw(text: []const u8) void {
     std.Io.File.stdout().writeStreamingAll(g_io, text) catch return;
-    std.Io.File.stdout().writeStreamingAll(g_io, "\n") catch return;
+}
+
+fn emitResponse(text: []const u8) void {
+    emitRaw(text);
+    emitRaw("\n");
+}
+
+fn appendJsonString(list: *std.ArrayList(u8), allocator: std.mem.Allocator, text: []const u8) void {
+    list.append(allocator, '"') catch return;
+    for (text) |byte| {
+        switch (byte) {
+            '"' => list.appendSlice(allocator, "\\\"") catch return,
+            '\\' => list.appendSlice(allocator, "\\\\") catch return,
+            '\n' => list.appendSlice(allocator, "\\n") catch return,
+            '\r' => list.appendSlice(allocator, "\\r") catch return,
+            '\t' => list.appendSlice(allocator, "\\t") catch return,
+            else => list.append(allocator, byte) catch return,
+        }
+    }
+    list.append(allocator, '"') catch return;
 }
 
 fn usage() void {
@@ -36,6 +59,7 @@ fn usage() void {
         \\Holotheca CLI
         \\  holotheca demo <unit-root> <paged.dll> <text.dll>
         \\  holotheca unit <unit-root> <plugin.dll>...
+        \\  holotheca health <unit-root> <plugin.dll>...
         \\  holotheca plugins <plugin.dll>...
         \\  holotheca query <plugin.dll> <unit-root> <json-request>
         \\
@@ -162,6 +186,86 @@ fn cmdQuery(args: []const [:0]const u8) bool {
     return call(registry, 0, args[4]);
 }
 
+fn cmdHealth(args: []const [:0]const u8) bool {
+    if (args.len < 3) {
+        usage();
+        return false;
+    }
+    const unit_root = args[2];
+    const registry = holo_registry_new() orelse return false;
+    defer holo_registry_free(registry);
+    _ = holo_registry_set_unit_root(registry, unit_root.ptr);
+
+    var loaded_ok = true;
+    var arg_index: usize = 3;
+    while (arg_index < args.len) : (arg_index += 1) {
+        if (!load(registry, args[arg_index])) loaded_ok = false;
+    }
+    const unit_ok = openUnit(registry, unit_root);
+    const healthy = loaded_ok and unit_ok;
+
+    const allocator = std.heap.page_allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(allocator);
+
+    out.appendSlice(allocator, if (healthy) "{\"healthy\":true" else "{\"healthy\":false") catch return false;
+
+    out.appendSlice(allocator, ",\"unit\":{") catch return false;
+    if (unit_ok) {
+        const id = holo_registry_unit_id(registry);
+        const driver = holo_registry_unit_driver(registry);
+        out.appendSlice(allocator, "\"id\":") catch return false;
+        appendJsonString(&out, allocator, if (id) |value| std.mem.span(value) else "");
+        out.appendSlice(allocator, ",\"driver\":") catch return false;
+        appendJsonString(&out, allocator, if (driver) |value| std.mem.span(value) else "");
+        out.appendSlice(allocator, ",\"status\":\"bound\"") catch return false;
+    } else {
+        out.appendSlice(allocator, "\"status\":\"unbound\"") catch return false;
+    }
+    out.appendSlice(allocator, "},\"plugins\":[") catch return false;
+
+    const count = holo_registry_count(registry);
+    var index: c_int = 0;
+    while (index < count) : (index += 1) {
+        if (index > 0) {
+            out.append(allocator, ',') catch return false;
+        }
+        out.appendSlice(allocator, "{\"id\":") catch return false;
+        const id = holo_registry_plugin_id(registry, index);
+        appendJsonString(&out, allocator, if (id) |value| std.mem.span(value) else "");
+
+        out.appendSlice(allocator, ",\"kind\":") catch return false;
+        const kind = holo_registry_plugin_kind(registry, index);
+        appendJsonString(&out, allocator, if (kind) |value| std.mem.span(value) else "");
+
+        out.appendSlice(allocator, ",\"declared\":[") catch return false;
+        const capability_count = holo_registry_plugin_capability_count(registry, index);
+        var capability_index: usize = 0;
+        while (capability_index < capability_count) : (capability_index += 1) {
+            if (capability_index > 0) {
+                out.append(allocator, ',') catch return false;
+            }
+            const capability = holo_registry_plugin_capability(registry, index, capability_index);
+            appendJsonString(&out, allocator, if (capability) |value| std.mem.span(value) else "");
+        }
+        out.appendSlice(allocator, "]") catch return false;
+
+        // ADR-0010: without a driver-side probe, nothing is observed. Report
+        // "unverified" instead of pretending declared == observed.
+        const verified = holo_registry_plugin_observed_verified(registry, index) != 0;
+        if (verified) {
+            out.appendSlice(allocator, ",\"observed\":\"verified\",\"effective\":\"pending\"") catch return false;
+        } else {
+            out.appendSlice(allocator, ",\"observed\":\"unverified\",\"effective\":\"unverified\"") catch return false;
+        }
+        out.appendSlice(allocator, "}") catch return false;
+    }
+    out.appendSlice(allocator, "]}") catch return false;
+
+    emitResponse(out.items);
+    return healthy;
+}
+
 fn cmdUnit(args: []const [:0]const u8) bool {
     if (args.len < 4) {
         usage();
@@ -208,6 +312,8 @@ pub fn main(init: std.process.Init) !void {
         cmdDemo(items)
     else if (std.mem.eql(u8, command, "unit"))
         cmdUnit(items)
+    else if (std.mem.eql(u8, command, "health"))
+        cmdHealth(items)
     else if (std.mem.eql(u8, command, "plugins"))
         cmdPlugins(items)
     else if (std.mem.eql(u8, command, "query"))
