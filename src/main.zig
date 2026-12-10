@@ -19,6 +19,14 @@ extern fn holo_registry_query(
 ) c_int;
 extern fn holo_registry_free_response(response: ?[*:0]u8) void;
 
+// Responses go to stdout (pipeable); diagnostics stay on stderr.
+var g_io: std.Io = undefined;
+
+fn emitResponse(text: []const u8) void {
+    std.Io.File.stdout().writeStreamingAll(g_io, text) catch return;
+    std.Io.File.stdout().writeStreamingAll(g_io, "\n") catch return;
+}
+
 fn usage() void {
     std.debug.print(
         \\Holotheca CLI
@@ -62,7 +70,7 @@ fn call(registry: ?*anyopaque, index: c_int, request: [:0]const u8) bool {
         return false;
     }
     if (response) |value| {
-        std.debug.print("{s}\n", .{std.mem.span(value)});
+        emitResponse(std.mem.span(value));
         holo_registry_free_response(value);
     }
     return true;
@@ -128,9 +136,10 @@ fn cmdQuery(args: []const [:0]const u8) bool {
     return call(registry, 0, args[4]);
 }
 
-pub fn main(init: std.process.Init.Minimal) !void {
+pub fn main(init: std.process.Init) !void {
+    g_io = init.io;
     const allocator = std.heap.page_allocator;
-    var iterator = try std.process.Args.Iterator.initAllocator(init.args, allocator);
+    var iterator = try std.process.Args.Iterator.initAllocator(init.minimal.args, allocator);
     defer iterator.deinit();
     var args: std.ArrayList([:0]const u8) = .empty;
     defer args.deinit(allocator);
