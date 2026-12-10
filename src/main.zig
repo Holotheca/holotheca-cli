@@ -28,6 +28,7 @@ extern fn holo_registry_plugin_capability(registry: ?*anyopaque, index: c_int, c
 extern fn holo_registry_plugin_observed_verified(registry: ?*anyopaque, index: c_int) c_int;
 extern fn holo_validate_plugin_manifest_file(path: [*:0]const u8, error_out: [*]u8, error_len: usize) c_int;
 extern fn holo_validate_unit_manifest_file(path: [*:0]const u8, error_out: [*]u8, error_len: usize) c_int;
+extern fn holo_registry_load_lock(registry: ?*anyopaque, lock_path: [*:0]const u8, error_out: [*]u8, error_len: usize) c_int;
 
 // Responses go to stdout (pipeable); diagnostics stay on stderr.
 var g_io: std.Io = undefined;
@@ -63,6 +64,7 @@ fn usage() void {
         \\  holotheca unit <unit-root> <plugin.dll>...
         \\  holotheca health <unit-root> <plugin.dll>...
         \\  holotheca validate <plugin|unit> <manifest.json>
+        \\  holotheca lock <plugins.lock>
         \\  holotheca plugins <plugin.dll>...
         \\  holotheca query <plugin.dll> <unit-root> <json-request>
         \\
@@ -187,6 +189,43 @@ fn cmdQuery(args: []const [:0]const u8) bool {
     _ = holo_registry_set_unit_root(registry, args[3].ptr);
     if (!load(registry, args[2])) return false;
     return call(registry, 0, args[4]);
+}
+
+fn cmdLock(args: []const [:0]const u8) bool {
+    if (args.len < 3) {
+        usage();
+        return false;
+    }
+    const registry = holo_registry_new() orelse return false;
+    defer holo_registry_free(registry);
+
+    var error_buf: [1024]u8 = undefined;
+    const rc = holo_registry_load_lock(registry, args[2].ptr, &error_buf, error_buf.len);
+    if (rc != 0) {
+        std.debug.print("lock rejected ({d}): {s}\n", .{ rc, std.mem.sliceTo(&error_buf, 0) });
+        return false;
+    }
+
+    const allocator = std.heap.page_allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(allocator);
+
+    const count = holo_registry_count(registry);
+    var header: [48]u8 = undefined;
+    const header_text = std.fmt.bufPrint(&header, "{{\"loaded\":{d},\"ids\":[", .{count}) catch return false;
+    out.appendSlice(allocator, header_text) catch return false;
+
+    var index: c_int = 0;
+    while (index < count) : (index += 1) {
+        if (index > 0) {
+            out.append(allocator, ',') catch return false;
+        }
+        const id = holo_registry_plugin_id(registry, index);
+        appendJsonString(&out, allocator, if (id) |value| std.mem.span(value) else "");
+    }
+    out.appendSlice(allocator, "]}") catch return false;
+    emitResponse(out.items);
+    return true;
 }
 
 fn cmdValidate(args: []const [:0]const u8) bool {
@@ -346,6 +385,8 @@ pub fn main(init: std.process.Init) !void {
         cmdHealth(items)
     else if (std.mem.eql(u8, command, "validate"))
         cmdValidate(items)
+    else if (std.mem.eql(u8, command, "lock"))
+        cmdLock(items)
     else if (std.mem.eql(u8, command, "plugins"))
         cmdPlugins(items)
     else if (std.mem.eql(u8, command, "query"))
