@@ -21,6 +21,8 @@ extern fn holo_registry_free_response(response: ?[*:0]u8) void;
 extern fn holo_registry_open_unit(registry: ?*anyopaque, unit_root: [*:0]const u8, error_out: [*]u8, error_len: usize) c_int;
 extern fn holo_registry_unit_id(registry: ?*anyopaque) ?[*:0]const u8;
 extern fn holo_registry_unit_driver(registry: ?*anyopaque) ?[*:0]const u8;
+extern fn holo_registry_unit_generation(registry: ?*anyopaque) ?[*:0]const u8;
+extern fn holo_unit_switch(unit_root: [*:0]const u8, generation: [*:0]const u8, error_out: [*]u8, error_len: usize) c_int;
 extern fn holo_registry_plugin_id(registry: ?*anyopaque, index: c_int) ?[*:0]const u8;
 extern fn holo_registry_plugin_kind(registry: ?*anyopaque, index: c_int) ?[*:0]const u8;
 extern fn holo_registry_plugin_capability_count(registry: ?*anyopaque, index: c_int) usize;
@@ -66,6 +68,7 @@ fn usage() void {
         \\  holotheca validate <plugin|unit> <manifest.json>
         \\  holotheca lock <plugins.lock>
         \\  holotheca inspect <plugin.dll>
+        \\  holotheca switch <unit-root> <generation>
         \\  holotheca plugins <plugin.dll>...
         \\  holotheca query <plugin.dll> <unit-root> <json-request>
         \\
@@ -321,10 +324,17 @@ fn cmdHealth(args: []const [:0]const u8) bool {
     if (unit_ok) {
         const id = holo_registry_unit_id(registry);
         const driver = holo_registry_unit_driver(registry);
+        const generation = holo_registry_unit_generation(registry);
         out.appendSlice(allocator, "\"id\":") catch return false;
         appendJsonString(&out, allocator, if (id) |value| std.mem.span(value) else "");
         out.appendSlice(allocator, ",\"driver\":") catch return false;
         appendJsonString(&out, allocator, if (driver) |value| std.mem.span(value) else "");
+        out.appendSlice(allocator, ",\"generation\":") catch return false;
+        if (generation) |value| {
+            appendJsonString(&out, allocator, std.mem.span(value));
+        } else {
+            out.appendSlice(allocator, "null") catch return false;
+        }
         out.appendSlice(allocator, ",\"status\":\"bound\"") catch return false;
     } else {
         out.appendSlice(allocator, "\"status\":\"unbound\"") catch return false;
@@ -390,12 +400,36 @@ fn cmdUnit(args: []const [:0]const u8) bool {
     const allocator = std.heap.page_allocator;
     const id = holo_registry_unit_id(registry);
     const driver = holo_registry_unit_driver(registry);
-    const out = std.fmt.allocPrint(allocator, "{{\"unit\":\"{s}\",\"driver\":\"{s}\"}}", .{
-        if (id) |value| std.mem.span(value) else "",
-        if (driver) |value| std.mem.span(value) else "",
-    }) catch return false;
-    defer allocator.free(out);
-    emitResponse(out);
+    const generation = holo_registry_unit_generation(registry);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(allocator);
+    out.appendSlice(allocator, "{\"unit\":") catch return false;
+    appendJsonString(&out, allocator, if (id) |value| std.mem.span(value) else "");
+    out.appendSlice(allocator, ",\"driver\":") catch return false;
+    appendJsonString(&out, allocator, if (driver) |value| std.mem.span(value) else "");
+    out.appendSlice(allocator, ",\"generation\":") catch return false;
+    if (generation) |value| {
+        appendJsonString(&out, allocator, std.mem.span(value));
+    } else {
+        out.appendSlice(allocator, "null") catch return false;
+    }
+    out.appendSlice(allocator, "}") catch return false;
+    emitResponse(out.items);
+    return true;
+}
+
+fn cmdSwitch(args: []const [:0]const u8) bool {
+    if (args.len < 4) {
+        usage();
+        return false;
+    }
+    var error_buf: [1024]u8 = undefined;
+    const rc = holo_unit_switch(args[2].ptr, args[3].ptr, &error_buf, error_buf.len);
+    if (rc != 0) {
+        std.debug.print("switch rejected ({d}): {s}\n", .{ rc, std.mem.sliceTo(&error_buf, 0) });
+        return false;
+    }
+    emitResponse("{\"switched\":true}");
     return true;
 }
 
@@ -427,6 +461,8 @@ pub fn main(init: std.process.Init) !void {
         cmdLock(items)
     else if (std.mem.eql(u8, command, "inspect"))
         cmdInspect(items)
+    else if (std.mem.eql(u8, command, "switch"))
+        cmdSwitch(items)
     else if (std.mem.eql(u8, command, "plugins"))
         cmdPlugins(items)
     else if (std.mem.eql(u8, command, "query"))
