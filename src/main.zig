@@ -25,6 +25,7 @@ extern fn holo_registry_unit_generation(registry: ?*anyopaque) ?[*:0]const u8;
 extern fn holo_unit_switch(unit_root: [*:0]const u8, generation: [*:0]const u8, error_out: [*]u8, error_len: usize) c_int;
 extern fn holo_unit_verify(unit_root: [*:0]const u8, out_checked: *usize, error_out: [*]u8, error_len: usize) c_int;
 extern fn holo_unit_pack(unit_root: [*:0]const u8, out_path: [*:0]const u8, error_out: [*]u8, error_len: usize) c_int;
+extern fn holo_unit_pack_ex(unit_root: [*:0]const u8, out_path: [*:0]const u8, force_zip64: c_int, error_out: [*]u8, error_len: usize) c_int;
 extern fn holo_unit_unpack(holo_path: [*:0]const u8, dest_dir: [*:0]const u8, error_out: [*]u8, error_len: usize) c_int;
 extern fn holo_unit_level(registry: ?*anyopaque, unit_root: [*:0]const u8, out_level: *c_int, out_checksums: *usize, out_has_checksums: *c_int, error_out: [*]u8, error_len: usize) c_int;
 extern fn holo_registry_plugin_id(registry: ?*anyopaque, index: c_int) ?[*:0]const u8;
@@ -75,7 +76,7 @@ fn usage() void {
         \\  holotheca switch <unit-root> <generation>
         \\  holotheca verify <unit-root>
         \\  holotheca level <unit-root> [plugin.dll|plugins.lock]...
-        \\  holotheca pack <unit-root> <out.holo>
+        \\  holotheca pack <unit-root> <out.holo> [--zip64]
         \\  holotheca unpack <file.holo> <dest-dir>
         \\  holotheca plugins <plugin.dll>...
         \\  holotheca query <plugin.dll> <unit-root> <json-request>
@@ -480,8 +481,18 @@ fn cmdPack(args: []const [:0]const u8) bool {
         usage();
         return false;
     }
+    var force_zip64: c_int = 0;
+    var arg_index: usize = 4;
+    while (arg_index < args.len) : (arg_index += 1) {
+        if (std.mem.eql(u8, args[arg_index], "--zip64")) {
+            force_zip64 = 1;
+        } else {
+            std.debug.print("pack: unknown option {s}\n", .{args[arg_index]});
+            return false;
+        }
+    }
     var error_buf: [1024]u8 = undefined;
-    const rc = holo_unit_pack(args[2].ptr, args[3].ptr, &error_buf, error_buf.len);
+    const rc = holo_unit_pack_ex(args[2].ptr, args[3].ptr, force_zip64, &error_buf, error_buf.len);
     if (rc != 0) {
         std.debug.print("pack failed ({d}): {s}\n", .{ rc, std.mem.sliceTo(&error_buf, 0) });
         return false;
