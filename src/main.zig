@@ -60,11 +60,12 @@ fn appendJsonString(list: *std.ArrayList(u8), allocator: std.mem.Allocator, text
 fn usage() void {
     std.debug.print(
         \\Holotheca CLI
-        \\  holotheca demo <unit-root> <paged.dll> <text.dll>
-        \\  holotheca unit <unit-root> <plugin.dll>...
-        \\  holotheca health <unit-root> <plugin.dll>...
+        \\  holotheca demo <unit-root> <plugin.dll>...|<plugins.lock>
+        \\  holotheca unit <unit-root> <plugin.dll>...|<plugins.lock>
+        \\  holotheca health <unit-root> <plugin.dll>...|<plugins.lock>
         \\  holotheca validate <plugin|unit> <manifest.json>
         \\  holotheca lock <plugins.lock>
+        \\  holotheca inspect <plugin.dll>
         \\  holotheca plugins <plugin.dll>...
         \\  holotheca query <plugin.dll> <unit-root> <json-request>
         \\
@@ -105,6 +106,24 @@ fn load(registry: ?*anyopaque, path: [:0]const u8) bool {
     return true;
 }
 
+// Every command that takes plugin paths also accepts a plugins.lock file.
+fn loadSource(registry: ?*anyopaque, path: [:0]const u8) bool {
+    if (std.mem.endsWith(u8, path, ".lock")) {
+        var error_buf: [1024]u8 = undefined;
+        const rc = holo_registry_load_lock(registry, path.ptr, &error_buf, error_buf.len);
+        if (rc != 0) {
+            std.debug.print("load {s} failed ({d}): {s}\n", .{
+                path,
+                rc,
+                std.mem.sliceTo(&error_buf, 0),
+            });
+            return false;
+        }
+        return true;
+    }
+    return load(registry, path);
+}
+
 fn call(registry: ?*anyopaque, index: c_int, request: [:0]const u8) bool {
     var response: ?[*:0]u8 = null;
     var error_buf: [1024]u8 = undefined;
@@ -131,18 +150,24 @@ fn call(registry: ?*anyopaque, index: c_int, request: [:0]const u8) bool {
 }
 
 fn cmdDemo(args: []const [:0]const u8) bool {
-    if (args.len < 5) {
+    if (args.len < 4) {
         usage();
         return false;
     }
     const registry = holo_registry_new() orelse return false;
     defer holo_registry_free(registry);
     _ = holo_registry_set_unit_root(registry, args[2].ptr);
-    if (!load(registry, args[3])) return false;
-    if (!load(registry, args[4])) return false;
+    var source_index: usize = 3;
+    while (source_index < args.len) : (source_index += 1) {
+        if (!loadSource(registry, args[source_index])) return false;
+    }
     if (!openUnit(registry, args[2])) return false;
 
     const count = holo_registry_count(registry);
+    if (count < 2) {
+        std.debug.print("demo needs at least 2 plugins, loaded {d}\n", .{count});
+        return false;
+    }
     std.debug.print("loaded {d} plugins\n", .{count});
     var index: c_int = 0;
     while (index < count) : (index += 1) {
@@ -165,7 +190,7 @@ fn cmdPlugins(args: []const [:0]const u8) bool {
     defer holo_registry_free(registry);
     var i: usize = 2;
     while (i < args.len) : (i += 1) {
-        if (!load(registry, args[i])) return false;
+        if (!loadSource(registry, args[i])) return false;
     }
     const count = holo_registry_count(registry);
     std.debug.print("loaded {d} plugins\n", .{count});
@@ -189,6 +214,19 @@ fn cmdQuery(args: []const [:0]const u8) bool {
     _ = holo_registry_set_unit_root(registry, args[3].ptr);
     if (!load(registry, args[2])) return false;
     return call(registry, 0, args[4]);
+}
+
+fn cmdInspect(args: []const [:0]const u8) bool {
+    if (args.len < 3) {
+        usage();
+        return false;
+    }
+    const registry = holo_registry_new() orelse return false;
+    defer holo_registry_free(registry);
+    if (!load(registry, args[2])) return false;
+    const manifest = holo_registry_describe(registry, 0) orelse return false;
+    emitResponse(std.mem.span(manifest));
+    return true;
 }
 
 fn cmdLock(args: []const [:0]const u8) bool {
@@ -268,7 +306,7 @@ fn cmdHealth(args: []const [:0]const u8) bool {
     var loaded_ok = true;
     var arg_index: usize = 3;
     while (arg_index < args.len) : (arg_index += 1) {
-        if (!load(registry, args[arg_index])) loaded_ok = false;
+        if (!loadSource(registry, args[arg_index])) loaded_ok = false;
     }
     const unit_ok = openUnit(registry, unit_root);
     const healthy = loaded_ok and unit_ok;
@@ -345,7 +383,7 @@ fn cmdUnit(args: []const [:0]const u8) bool {
     _ = holo_registry_set_unit_root(registry, args[2].ptr);
     var index: usize = 3;
     while (index < args.len) : (index += 1) {
-        if (!load(registry, args[index])) return false;
+        if (!loadSource(registry, args[index])) return false;
     }
     if (!openUnit(registry, args[2])) return false;
 
@@ -387,6 +425,8 @@ pub fn main(init: std.process.Init) !void {
         cmdValidate(items)
     else if (std.mem.eql(u8, command, "lock"))
         cmdLock(items)
+    else if (std.mem.eql(u8, command, "inspect"))
+        cmdInspect(items)
     else if (std.mem.eql(u8, command, "plugins"))
         cmdPlugins(items)
     else if (std.mem.eql(u8, command, "query"))
