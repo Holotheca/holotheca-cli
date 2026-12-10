@@ -23,6 +23,7 @@ extern fn holo_registry_unit_id(registry: ?*anyopaque) ?[*:0]const u8;
 extern fn holo_registry_unit_driver(registry: ?*anyopaque) ?[*:0]const u8;
 extern fn holo_registry_unit_generation(registry: ?*anyopaque) ?[*:0]const u8;
 extern fn holo_unit_switch(unit_root: [*:0]const u8, generation: [*:0]const u8, error_out: [*]u8, error_len: usize) c_int;
+extern fn holo_unit_verify(unit_root: [*:0]const u8, out_checked: *usize, error_out: [*]u8, error_len: usize) c_int;
 extern fn holo_registry_plugin_id(registry: ?*anyopaque, index: c_int) ?[*:0]const u8;
 extern fn holo_registry_plugin_kind(registry: ?*anyopaque, index: c_int) ?[*:0]const u8;
 extern fn holo_registry_plugin_capability_count(registry: ?*anyopaque, index: c_int) usize;
@@ -69,6 +70,7 @@ fn usage() void {
         \\  holotheca lock <plugins.lock>
         \\  holotheca inspect <plugin.dll>
         \\  holotheca switch <unit-root> <generation>
+        \\  holotheca verify <unit-root>
         \\  holotheca plugins <plugin.dll>...
         \\  holotheca query <plugin.dll> <unit-root> <json-request>
         \\
@@ -418,6 +420,24 @@ fn cmdUnit(args: []const [:0]const u8) bool {
     return true;
 }
 
+fn cmdVerify(args: []const [:0]const u8) bool {
+    if (args.len < 3) {
+        usage();
+        return false;
+    }
+    var checked: usize = 0;
+    var error_buf: [1024]u8 = undefined;
+    const rc = holo_unit_verify(args[2].ptr, &checked, &error_buf, error_buf.len);
+    if (rc != 0) {
+        std.debug.print("verify failed ({d}): {s}\n", .{ rc, std.mem.sliceTo(&error_buf, 0) });
+        return false;
+    }
+    var buffer: [64]u8 = undefined;
+    const text = std.fmt.bufPrint(&buffer, "{{\"verified\":true,\"checksums\":{d}}}", .{checked}) catch return false;
+    emitResponse(text);
+    return true;
+}
+
 fn cmdSwitch(args: []const [:0]const u8) bool {
     if (args.len < 4) {
         usage();
@@ -463,6 +483,8 @@ pub fn main(init: std.process.Init) !void {
         cmdInspect(items)
     else if (std.mem.eql(u8, command, "switch"))
         cmdSwitch(items)
+    else if (std.mem.eql(u8, command, "verify"))
+        cmdVerify(items)
     else if (std.mem.eql(u8, command, "plugins"))
         cmdPlugins(items)
     else if (std.mem.eql(u8, command, "query"))
