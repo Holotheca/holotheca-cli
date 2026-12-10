@@ -10,12 +10,15 @@ pub fn build(b: *std.Build) void {
     const spec_dir = b.option([]const u8, "spec", "path to holotheca-spec") orelse "../holotheca-spec";
     const platform_dir = b.option([]const u8, "platform", "path to holotheca-platform") orelse "../holotheca-platform";
     const core_dir = b.option([]const u8, "core", "path to holotheca-core") orelse "../holotheca-core";
+    const components_dir = b.option([]const u8, "components", "path to holotheca-components-base") orelse "../holotheca-components-base";
 
     const spec_inc = b.path(b.pathJoin(&.{ spec_dir, "include" }));
     const platform_inc = b.path(b.pathJoin(&.{ platform_dir, "include" }));
     const core_inc = b.path(b.pathJoin(&.{ core_dir, "include" }));
+    const components_inc = b.path(b.pathJoin(&.{ components_dir, "include" }));
     const platform_root = b.path(platform_dir);
     const core_root = b.path(core_dir);
+    const components_root = b.path(components_dir);
 
     const module = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
@@ -26,6 +29,7 @@ pub fn build(b: *std.Build) void {
     module.addIncludePath(spec_inc);
     module.addIncludePath(platform_inc);
     module.addIncludePath(core_inc);
+    module.addIncludePath(components_inc);
     module.addCSourceFiles(.{
         .root = platform_root,
         .files = &.{"src/platform.c"},
@@ -34,6 +38,11 @@ pub fn build(b: *std.Build) void {
     module.addCSourceFiles(.{
         .root = core_root,
         .files = &.{"src/core.c"},
+        .flags = &.{ "-fno-sanitize=all", "-std=c99" },
+    });
+    module.addCSourceFiles(.{
+        .root = components_root,
+        .files = &.{"src/json.c"},
         .flags = &.{ "-fno-sanitize=all", "-std=c99" },
     });
 

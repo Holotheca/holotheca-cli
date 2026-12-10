@@ -18,6 +18,10 @@ extern fn holo_registry_query(
     error_len: usize,
 ) c_int;
 extern fn holo_registry_free_response(response: ?[*:0]u8) void;
+extern fn holo_registry_open_unit(registry: ?*anyopaque, unit_root: [*:0]const u8, error_out: [*]u8, error_len: usize) c_int;
+extern fn holo_registry_unit_id(registry: ?*anyopaque) ?[*:0]const u8;
+extern fn holo_registry_unit_driver(registry: ?*anyopaque) ?[*:0]const u8;
+extern fn holo_registry_plugin_id(registry: ?*anyopaque, index: c_int) ?[*:0]const u8;
 
 // Responses go to stdout (pipeable); diagnostics stay on stderr.
 var g_io: std.Io = undefined;
@@ -31,10 +35,31 @@ fn usage() void {
     std.debug.print(
         \\Holotheca CLI
         \\  holotheca demo <unit-root> <paged.dll> <text.dll>
+        \\  holotheca unit <unit-root> <plugin.dll>...
         \\  holotheca plugins <plugin.dll>...
         \\  holotheca query <plugin.dll> <unit-root> <json-request>
         \\
     , .{});
+}
+
+fn openUnit(registry: ?*anyopaque, unit_root: [:0]const u8) bool {
+    var error_buf: [1024]u8 = undefined;
+    const rc = holo_registry_open_unit(registry, unit_root.ptr, &error_buf, error_buf.len);
+    if (rc != 0) {
+        std.debug.print("unit {s} rejected ({d}): {s}\n", .{
+            unit_root,
+            rc,
+            std.mem.sliceTo(&error_buf, 0),
+        });
+        return false;
+    }
+    const id = holo_registry_unit_id(registry);
+    const driver = holo_registry_unit_driver(registry);
+    std.debug.print("unit {s} bound to driver {s}\n", .{
+        if (id) |value| std.mem.span(value) else "?",
+        if (driver) |value| std.mem.span(value) else "?",
+    });
+    return true;
 }
 
 fn load(registry: ?*anyopaque, path: [:0]const u8) bool {
@@ -86,6 +111,7 @@ fn cmdDemo(args: []const [:0]const u8) bool {
     _ = holo_registry_set_unit_root(registry, args[2].ptr);
     if (!load(registry, args[3])) return false;
     if (!load(registry, args[4])) return false;
+    if (!openUnit(registry, args[2])) return false;
 
     const count = holo_registry_count(registry);
     std.debug.print("loaded {d} plugins\n", .{count});
@@ -136,6 +162,32 @@ fn cmdQuery(args: []const [:0]const u8) bool {
     return call(registry, 0, args[4]);
 }
 
+fn cmdUnit(args: []const [:0]const u8) bool {
+    if (args.len < 4) {
+        usage();
+        return false;
+    }
+    const registry = holo_registry_new() orelse return false;
+    defer holo_registry_free(registry);
+    _ = holo_registry_set_unit_root(registry, args[2].ptr);
+    var index: usize = 3;
+    while (index < args.len) : (index += 1) {
+        if (!load(registry, args[index])) return false;
+    }
+    if (!openUnit(registry, args[2])) return false;
+
+    const allocator = std.heap.page_allocator;
+    const id = holo_registry_unit_id(registry);
+    const driver = holo_registry_unit_driver(registry);
+    const out = std.fmt.allocPrint(allocator, "{{\"unit\":\"{s}\",\"driver\":\"{s}\"}}", .{
+        if (id) |value| std.mem.span(value) else "",
+        if (driver) |value| std.mem.span(value) else "",
+    }) catch return false;
+    defer allocator.free(out);
+    emitResponse(out);
+    return true;
+}
+
 pub fn main(init: std.process.Init) !void {
     g_io = init.io;
     const allocator = std.heap.page_allocator;
@@ -154,6 +206,8 @@ pub fn main(init: std.process.Init) !void {
     const command = std.mem.span(items[1].ptr);
     const ok = if (std.mem.eql(u8, command, "demo"))
         cmdDemo(items)
+    else if (std.mem.eql(u8, command, "unit"))
+        cmdUnit(items)
     else if (std.mem.eql(u8, command, "plugins"))
         cmdPlugins(items)
     else if (std.mem.eql(u8, command, "query"))
