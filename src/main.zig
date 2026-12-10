@@ -26,6 +26,7 @@ extern fn holo_unit_switch(unit_root: [*:0]const u8, generation: [*:0]const u8, 
 extern fn holo_unit_verify(unit_root: [*:0]const u8, out_checked: *usize, error_out: [*]u8, error_len: usize) c_int;
 extern fn holo_unit_pack(unit_root: [*:0]const u8, out_path: [*:0]const u8, error_out: [*]u8, error_len: usize) c_int;
 extern fn holo_unit_unpack(holo_path: [*:0]const u8, dest_dir: [*:0]const u8, error_out: [*]u8, error_len: usize) c_int;
+extern fn holo_unit_level(registry: ?*anyopaque, unit_root: [*:0]const u8, out_level: *c_int, out_checksums: *usize, out_has_checksums: *c_int, error_out: [*]u8, error_len: usize) c_int;
 extern fn holo_registry_plugin_id(registry: ?*anyopaque, index: c_int) ?[*:0]const u8;
 extern fn holo_registry_plugin_kind(registry: ?*anyopaque, index: c_int) ?[*:0]const u8;
 extern fn holo_registry_plugin_capability_count(registry: ?*anyopaque, index: c_int) usize;
@@ -73,6 +74,7 @@ fn usage() void {
         \\  holotheca inspect <plugin.dll>
         \\  holotheca switch <unit-root> <generation>
         \\  holotheca verify <unit-root>
+        \\  holotheca level <unit-root> [plugin.dll|plugins.lock]...
         \\  holotheca pack <unit-root> <out.holo>
         \\  holotheca unpack <file.holo> <dest-dir>
         \\  holotheca plugins <plugin.dll>...
@@ -424,6 +426,37 @@ fn cmdUnit(args: []const [:0]const u8) bool {
     return true;
 }
 
+fn cmdLevel(args: []const [:0]const u8) bool {
+    if (args.len < 3) {
+        usage();
+        return false;
+    }
+    const registry = holo_registry_new() orelse return false;
+    defer holo_registry_free(registry);
+    var source_index: usize = 3;
+    while (source_index < args.len) : (source_index += 1) {
+        if (!loadSource(registry, args[source_index])) return false;
+    }
+
+    var level: c_int = 0;
+    var checksums: usize = 0;
+    var has_checksums: c_int = 0;
+    var error_buf: [1024]u8 = undefined;
+    const rc = holo_unit_level(registry, args[2].ptr, &level, &checksums, &has_checksums, &error_buf, error_buf.len);
+    if (rc != 0) {
+        std.debug.print("level failed (reached {d}): {s}\n", .{ level, std.mem.sliceTo(&error_buf, 0) });
+        return false;
+    }
+    var buffer: [128]u8 = undefined;
+    const text = std.fmt.bufPrint(
+        &buffer,
+        "{{\"level\":{d},\"has_checksums\":{s},\"checksums\":{d},\"driver_loaded\":{s}}}",
+        .{ level, if (has_checksums != 0) "true" else "false", checksums, if (level >= 3) "true" else "false" },
+    ) catch return false;
+    emitResponse(text);
+    return true;
+}
+
 fn cmdVerify(args: []const [:0]const u8) bool {
     if (args.len < 3) {
         usage();
@@ -519,6 +552,8 @@ pub fn main(init: std.process.Init) !void {
         cmdSwitch(items)
     else if (std.mem.eql(u8, command, "verify"))
         cmdVerify(items)
+    else if (std.mem.eql(u8, command, "level"))
+        cmdLevel(items)
     else if (std.mem.eql(u8, command, "pack"))
         cmdPack(items)
     else if (std.mem.eql(u8, command, "unpack"))
