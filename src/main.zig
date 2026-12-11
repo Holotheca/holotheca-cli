@@ -1181,6 +1181,15 @@ fn emitTextOp(op: []const u8, text: []const u8) void {
     emitResponse(out.items);
 }
 
+fn readU64(bytes: []const u8) u64 {
+    var value: u64 = 0;
+    var index: usize = 0;
+    while (index < 8) : (index += 1) {
+        value |= @as(u64, bytes[index]) << @intCast(index * 8);
+    }
+    return value;
+}
+
 fn readU32(bytes: []const u8) u32 {
     return @as(u32, bytes[0]) |
         (@as(u32, bytes[1]) << 8) |
@@ -1452,17 +1461,17 @@ fn cmdQuery(args: []const [:0]const u8) bool {
                 var buffer: std.ArrayList(u8) = .empty;
                 defer buffer.deinit(allocator);
                 buffer.appendSlice(allocator, "{\"op\":\"search\",\"count\":") catch return false;
-                var number: [32]u8 = undefined;
+                var number: [128]u8 = undefined;
                 const count_text = std.fmt.bufPrint(&number, "{d}", .{count}) catch return false;
                 buffer.appendSlice(allocator, count_text) catch return false;
                 buffer.appendSlice(allocator, ",\"hits\":[") catch return false;
                 var index: usize = 0;
-                while (index < count and 4 + (index + 1) * 8 <= out_len) : (index += 1) {
-                    const base = 4 + index * 8;
+                while (index < count and 4 + (index + 1) * 12 <= out_len) : (index += 1) {
+                    const base = 4 + index * 12;
                     const hit = std.fmt.bufPrint(&number, "{s}{{\"page\":{d},\"offset\":{d}}}", .{
                         if (index == 0) "" else ",",
                         readU32(value[base .. base + 4]),
-                        readU32(value[base + 4 .. base + 8]),
+                        readU64(value[base + 4 .. base + 12]),
                     }) catch return false;
                     buffer.appendSlice(allocator, hit) catch return false;
                 }
