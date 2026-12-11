@@ -1430,6 +1430,50 @@ fn cmdQuery(args: []const [:0]const u8) bool {
         return true;
     }
 
+    if (std.mem.eql(u8, op, "search")) {
+        const needle_value = root.get("needle") orelse {
+            std.debug.print("query: missing needle\n", .{});
+            return false;
+        };
+        if (needle_value != .string) {
+            std.debug.print("query: needle must be a string\n", .{});
+            return false;
+        }
+        var list: std.ArrayList(u8) = .empty;
+        defer list.deinit(allocator);
+        var length_bytes: [4]u8 = undefined;
+        putU32(&length_bytes, @intCast(needle_value.string.len));
+        list.appendSlice(allocator, &length_bytes) catch return false;
+        list.appendSlice(allocator, needle_value.string) catch return false;
+        if (!callOpChecked(registry, 0, "search", list.items, required, &out, &out_len)) return false;
+        if (out) |value| {
+            if (out_len >= 4) {
+                const count = readU32(value[0..4]);
+                var buffer: std.ArrayList(u8) = .empty;
+                defer buffer.deinit(allocator);
+                buffer.appendSlice(allocator, "{\"op\":\"search\",\"count\":") catch return false;
+                var number: [32]u8 = undefined;
+                const count_text = std.fmt.bufPrint(&number, "{d}", .{count}) catch return false;
+                buffer.appendSlice(allocator, count_text) catch return false;
+                buffer.appendSlice(allocator, ",\"hits\":[") catch return false;
+                var index: usize = 0;
+                while (index < count and 4 + (index + 1) * 8 <= out_len) : (index += 1) {
+                    const base = 4 + index * 8;
+                    const hit = std.fmt.bufPrint(&number, "{s}{{\"page\":{d},\"offset\":{d}}}", .{
+                        if (index == 0) "" else ",",
+                        readU32(value[base .. base + 4]),
+                        readU32(value[base + 4 .. base + 8]),
+                    }) catch return false;
+                    buffer.appendSlice(allocator, hit) catch return false;
+                }
+                buffer.appendSlice(allocator, "]}\n") catch return false;
+                emitRaw(buffer.items);
+            }
+            holo_registry_free_response(value);
+        }
+        return true;
+    }
+
     if (std.mem.eql(u8, op, "align")) {
         const needle_value = root.get("needle") orelse {
             std.debug.print("query: missing needle\n", .{});
