@@ -57,11 +57,15 @@ fn allocSentinel(allocator: std.mem.Allocator, text: []const u8) ?[:0]u8 {
 }
 
 fn readFileBytes(allocator: std.mem.Allocator, path: [:0]const u8) ?[]u8 {
+    return readFileBytesLimited(allocator, path, MAX_REQUEST_BYTES);
+}
+
+fn readFileBytesLimited(allocator: std.mem.Allocator, path: [:0]const u8, limit: usize) ?[]u8 {
     const handle = fopen(path.ptr, "rb") orelse return null;
     defer _ = fclose(handle);
     if (fseek(handle, 0, SEEK_END) != 0) return null;
     const size = ftell(handle);
-    if (size < 0 or size > MAX_REQUEST_BYTES) return null;
+    if (size < 0 or @as(usize, @intCast(size)) > limit) return null;
     if (fseek(handle, 0, SEEK_SET) != 0) return null;
     const buffer = allocator.alloc(u8, @intCast(size)) catch return null;
     const read = fread(buffer.ptr, 1, buffer.len, handle);
@@ -102,6 +106,8 @@ extern fn holo_validate_unit_manifest_file(path: [*:0]const u8, error_out: [*]u8
 extern fn holo_registry_load_lock(registry: ?*anyopaque, lock_path: [*:0]const u8, error_out: [*]u8, error_len: usize) c_int;
 extern fn holo_registry_set_public_key(registry: ?*anyopaque, key: [*]const u8) c_int;
 extern fn holo_sig_sign_file(secret_key: [*]const u8, file: [*:0]const u8) c_int;
+extern fn holo_ed25519_public_key(secret_key: [*]const u8, out_public: [*]u8) c_int;
+extern fn holo_ed25519_sign(secret_key: [*]const u8, message: [*]const u8, message_len: usize, out_signature: [*]u8) c_int;
 extern fn holo_sig_verify_file(public_key: [*]const u8, file: [*:0]const u8) c_int;
 
 var g_public_key: ?[32]u8 = null;
@@ -153,7 +159,9 @@ fn usage() void {
         \\  holotheca unpack <file.holo> <dest-dir>
         \\  holotheca plugins <plugin.dll>...
         \\  holotheca query <plugin.dll> <unit-root> <json-request|@file> [--require <capability>]
+        \\  holotheca pubkey <secret-key-hex>
         \\  holotheca sign <secret-key-hex> <file>
+        \\  holotheca sign-hex <secret-key-hex> <file>   (prints the 128-hex signature)
         \\  holotheca verify-sig <public-key-hex> <file>
         \\  global: --public-key <hex>  --allow-unsigned (lock loading)
         \\
@@ -221,6 +229,63 @@ fn cmdSign(items: [][:0]const u8) bool {
         std.debug.print("sign: cannot sign {s}\n", .{items[3]});
         return false;
     }
+    return true;
+}
+
+fn cmdPublicKey(items: [][:0]const u8) bool {
+    if (items.len < 3) {
+        std.debug.print("pubkey: usage: holotheca pubkey <secret-key-hex>\n", .{});
+        return false;
+    }
+    var seed: [32]u8 = undefined;
+    const hex = items[2];
+    if (hex.len != 64) {
+        std.debug.print("pubkey: secret key must be 64 hex chars\n", .{});
+        return false;
+    }
+    _ = std.fmt.hexToBytes(&seed, hex) catch {
+        std.debug.print("pubkey: secret key is not hex\n", .{});
+        return false;
+    };
+    var public_key: [32]u8 = undefined;
+    if (holo_ed25519_public_key(@ptrCast(&seed), @ptrCast(&public_key)) != 0) {
+        std.debug.print("pubkey: derivation failed\n", .{});
+        return false;
+    }
+    var out: [80]u8 = undefined;
+    const text = std.fmt.bufPrint(&out, "{x}\n", .{public_key}) catch return false;
+    emitRaw(text);
+    return true;
+}
+
+fn cmdSignHex(items: [][:0]const u8) bool {
+    if (items.len < 4) {
+        std.debug.print("sign-hex: usage: holotheca sign-hex <secret-key-hex> <file>\n", .{});
+        return false;
+    }
+    var seed: [32]u8 = undefined;
+    const hex = items[2];
+    if (hex.len != 64) {
+        std.debug.print("sign-hex: secret key must be 64 hex chars\n", .{});
+        return false;
+    }
+    _ = std.fmt.hexToBytes(&seed, hex) catch return false;
+    const allocator = std.heap.page_allocator;
+    const path = allocSentinel(allocator, items[3]) orelse return false;
+    defer allocator.free(path);
+    const bytes = readFileBytesLimited(allocator, path, 64 * 1024 * 1024) orelse {
+        std.debug.print("sign-hex: cannot read {s}\n", .{items[3]});
+        return false;
+    };
+    defer allocator.free(bytes);
+    var signature: [64]u8 = undefined;
+    if (holo_ed25519_sign(@ptrCast(&seed), bytes.ptr, bytes.len, @ptrCast(&signature)) != 0) {
+        std.debug.print("sign-hex: signing failed\n", .{});
+        return false;
+    }
+    var out: [130]u8 = undefined;
+    const text = std.fmt.bufPrint(&out, "{x}\n", .{signature}) catch return false;
+    emitRaw(text);
     return true;
 }
 
@@ -1497,8 +1562,12 @@ pub fn main(init: std.process.Init) !void {
         cmdPlugins(items)
     else if (std.mem.eql(u8, command, "query"))
         cmdQuery(items)
+    else if (std.mem.eql(u8, command, "pubkey"))
+        cmdPublicKey(items)
     else if (std.mem.eql(u8, command, "sign"))
         cmdSign(items)
+    else if (std.mem.eql(u8, command, "sign-hex"))
+        cmdSignHex(items)
     else if (std.mem.eql(u8, command, "verify-sig"))
         cmdVerifySig(items)
     else blk: {
