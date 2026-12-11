@@ -329,13 +329,29 @@ fn cmdPlugins(args: []const [:0]const u8) bool {
     }
     const count = holo_registry_count(registry);
     std.debug.print("loaded {d} plugins\n", .{count});
+    const allocator = std.heap.page_allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(allocator);
+    out.appendSlice(allocator, "{\"loaded\":") catch return false;
+    var number: [32]u8 = undefined;
+    const count_text = std.fmt.bufPrint(&number, "{d}", .{count}) catch return false;
+    out.appendSlice(allocator, count_text) catch return false;
+    out.appendSlice(allocator, ",\"plugins\":[") catch return false;
     var index: c_int = 0;
     while (index < count) : (index += 1) {
-        const described = holo_registry_describe(registry, index);
-        if (described) |value| {
-            std.debug.print("plugin[{d}] {s}\n", .{ index, std.mem.span(value) });
+        if (index > 0) {
+            out.append(allocator, ',') catch return false;
         }
+        out.appendSlice(allocator, "{\"id\":") catch return false;
+        const id = holo_registry_plugin_id(registry, index);
+        appendJsonString(&out, allocator, if (id) |value| std.mem.span(value) else "");
+        out.appendSlice(allocator, ",\"kind\":") catch return false;
+        const kind = holo_registry_plugin_kind(registry, index);
+        appendJsonString(&out, allocator, if (kind) |value| std.mem.span(value) else "");
+        out.append(allocator, '}') catch return false;
     }
+    out.appendSlice(allocator, "]}") catch return false;
+    emitResponse(out.items);
     return true;
 }
 

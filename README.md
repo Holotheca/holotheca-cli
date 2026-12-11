@@ -61,7 +61,13 @@ holotheca validate <plugin|unit> <manifest.json>
 holotheca lock     <plugins.lock>
 ```
 
-`inspect` prints the manifest a plugin reports:
+`plugins` prints the loaded set to stdout:
+
+```json
+{"loaded":2,"plugins":[{"id":"driver-paged","kind":"driver"},{"id":"query-text","kind":"operator"}]}
+```
+
+`inspect` prints the full manifest a plugin reports:
 
 ```json
 {"id":"driver-paged","kind":"driver","version":"0.1.0","abi":2,
@@ -155,12 +161,10 @@ passed. `level` still stops at L3.
 
 ## Output and exit codes
 
-- JSON results go to **stdout**; diagnostics (`unit ... bound`, load messages)
+- JSON results go to **stdout**; diagnostics (`unit ... bound`, `loaded N plugins`)
   go to **stderr**.
 - Exit code `0` means success, non-zero means failure. There is no finer code
   contract yet.
-- `plugins` currently prints its list to stderr (it uses the same diagnostic
-  path); prefer `inspect` for machine-readable output.
 
 ## License
 
