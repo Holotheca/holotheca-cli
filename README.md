@@ -31,6 +31,16 @@ holotheca pack     <unit-root> <out.holo> [--zip64]
 holotheca unpack   <file.holo> <dest-dir>
 ```
 
+`unpack` refuses an archive with no valid `<file>.holo.sig` when a public key is
+configured (`--public-key`), and it checks the signature **before** extracting:
+
+```
+unpack refused: unit.holo has no valid .sig for the configured public key
+```
+
+`--allow-unsigned` opts out explicitly; without a configured key the archive is
+unpacked as before and nothing is claimed to be verified.
+
 `unit` reports the binding:
 
 ```json

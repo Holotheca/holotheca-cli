@@ -1385,6 +1385,16 @@ fn cmdUnpack(args: []const [:0]const u8) bool {
         usage();
         return false;
     }
+    // A configured public key makes the archive signature mandatory, and it is
+    // checked before extraction: do not unpack what we cannot attribute.
+    if (!g_allow_unsigned) {
+        if (g_public_key) |*key| {
+            if (holo_sig_verify_file(@ptrCast(key), args[2].ptr) != 0) {
+                std.debug.print("unpack refused: {s} has no valid .sig for the configured public key\n", .{args[2]});
+                return false;
+            }
+        }
+    }
     var error_buf: [1024]u8 = undefined;
     const rc = holo_unit_unpack(args[2].ptr, args[3].ptr, &error_buf, error_buf.len);
     if (rc != 0) {
