@@ -109,6 +109,15 @@ extern fn holo_registry_set_public_key(registry: ?*anyopaque, key: [*]const u8) 
 extern fn holo_sig_sign_file(secret_key: [*]const u8, file: [*:0]const u8) c_int;
 extern fn holo_ed25519_public_key(secret_key: [*]const u8, out_public: [*]u8) c_int;
 extern fn holo_ed25519_sign(secret_key: [*]const u8, message: [*]const u8, message_len: usize, out_signature: [*]u8) c_int;
+const HoloChunkEntry = extern struct {
+    path: [*:0]const u8,
+    data: [*]const u8,
+    len: usize,
+};
+
+extern fn holo_chunk_write(chunk_path: [*:0]const u8, entries: [*]const HoloChunkEntry, count: usize, error_out: [*]u8, error_len: usize) c_int;
+extern fn holo_chunk_verify(chunk_path: [*:0]const u8, error_out: [*]u8, error_len: usize) c_int;
+extern fn holo_sha256_hex(data: [*]const u8, len: usize, out_hex: [*]u8) void;
 extern fn holo_sig_verify_file(public_key: [*]const u8, file: [*:0]const u8) c_int;
 
 var g_public_key: ?[32]u8 = null;
@@ -163,6 +172,8 @@ fn usage() void {
         \\  holotheca pubkey <secret-key-hex>
         \\  holotheca sign <secret-key-hex> <file>
         \\  holotheca sign-hex <secret-key-hex> <file>   (prints the 128-hex signature)
+        \\  holotheca holoset-pack <root> <files-list> <out.holoset> [--max-file-size <bytes>]
+        \\  holotheca holoset-verify <manifest.holoset>
         \\  holotheca verify-sig <public-key-hex> <file>
         \\  global: --public-key <hex> | --publishers <file>  --allow-unsigned (lock loading)
         \\
@@ -338,6 +349,335 @@ fn cmdSignHex(items: [][:0]const u8) bool {
     return true;
 }
 
+extern fn fwrite(ptr: [*]const u8, size: usize, count: usize, stream: ?*anyopaque) usize;
+
+fn fileSizeOf(path: [:0]const u8) ?usize {
+    const handle = fopen(path.ptr, "rb") orelse return null;
+    defer _ = fclose(handle);
+    if (fseek(handle, 0, SEEK_END) != 0) return null;
+    const size = ftell(handle);
+    if (size < 0) return null;
+    return @intCast(size);
+}
+
+fn appendEscaped(out: *std.ArrayList(u8), allocator: std.mem.Allocator, text: []const u8) !void {
+    try out.append(allocator, '"');
+    for (text) |c| {
+        switch (c) {
+            '"' => try out.appendSlice(allocator, "\\\""),
+            '\\' => try out.appendSlice(allocator, "\\\\"),
+            else => try out.append(allocator, c),
+        }
+    }
+    try out.append(allocator, '"');
+}
+
+fn cmdHolosetPack(items: [][:0]const u8) bool {
+    if (items.len < 5) {
+        std.debug.print("holoset-pack: usage: holotheca holoset-pack <root> <files-list> <out.holoset> [--max-file-size <bytes>]\n", .{});
+        return false;
+    }
+    const allocator = std.heap.page_allocator;
+    var max_bytes: usize = 2 * 1024 * 1024 * 1024;
+    var arg_index: usize = 5;
+    while (arg_index < items.len) : (arg_index += 1) {
+        if (std.mem.eql(u8, items[arg_index], "--max-file-size")) {
+            if (arg_index + 1 >= items.len) {
+                std.debug.print("holoset-pack: --max-file-size needs a value\n", .{});
+                return false;
+            }
+            max_bytes = std.fmt.parseInt(usize, items[arg_index + 1], 10) catch {
+                std.debug.print("holoset-pack: bad --max-file-size\n", .{});
+                return false;
+            };
+            arg_index += 1;
+        }
+    }
+
+    const root = allocSentinel(allocator, items[2]) orelse return false;
+    defer allocator.free(root);
+    const list_path = allocSentinel(allocator, items[3]) orelse return false;
+    defer allocator.free(list_path);
+    const list_bytes = readFileBytesLimited(allocator, list_path, 16 * 1024 * 1024) orelse {
+        std.debug.print("holoset-pack: cannot read file list\n", .{});
+        return false;
+    };
+    defer allocator.free(list_bytes);
+
+    const root_text = items[2];
+    const out_dir = std.fs.path.dirname(items[4]) orelse ".";
+    const out_base = std.fs.path.basename(items[4]);
+    var stem = out_base;
+    if (std.mem.endsWith(u8, stem, ".holoset")) {
+        stem = stem[0 .. stem.len - ".holoset".len];
+    }
+
+    var paths: std.ArrayList([]const u8) = .empty;
+    defer paths.deinit(allocator);
+    var sizes: std.ArrayList(usize) = .empty;
+    defer sizes.deinit(allocator);
+
+    var chunks_json: std.ArrayList(u8) = .empty;
+    defer chunks_json.deinit(allocator);
+    chunks_json.append(allocator, '[') catch return false;
+    var objects_json: std.ArrayList(u8) = .empty;
+    defer objects_json.deinit(allocator);
+    objects_json.append(allocator, '{') catch return false;
+
+    var chunk_index: usize = 0;
+    var total_objects: usize = 0;
+    var total_bytes: usize = 0;
+    var pending_bytes: usize = 0;
+    var first_object_total = true;
+    var chunk_offset: usize = 0;
+
+    var line_start: usize = 0;
+    while (line_start <= list_bytes.len) {
+        const newline = std.mem.indexOfScalarPos(u8, list_bytes, line_start, '\n') orelse list_bytes.len;
+        const line = std.mem.trim(u8, list_bytes[line_start..newline], " \r\t");
+        line_start = newline + 1;
+        if (line.len == 0 or line[0] == '#') {
+            if (newline >= list_bytes.len) break;
+            continue;
+        }
+        if (std.mem.indexOf(u8, line, "..") != null or line[0] == '/') {
+            std.debug.print("holoset-pack: unsafe path in list: {s}\n", .{line});
+            return false;
+        }
+        const rel = allocator.dupe(u8, line) catch return false;
+        const full_text = std.fmt.allocPrint(allocator, "{s}/{s}", .{ root_text, line }) catch return false;
+        const full = allocSentinel(allocator, full_text) orelse return false;
+        const size = fileSizeOf(full) orelse {
+            std.debug.print("holoset-pack: cannot read {s}\n", .{full_text});
+            return false;
+        };
+        allocator.free(full);
+        if (size > max_bytes) {
+            std.debug.print("holoset-pack: {s} is {d} bytes, above --max-file-size {d} (parts not implemented yet)\n", .{ line, size, max_bytes });
+            return false;
+        }
+        const header_reserve = 2048 + 256 * (paths.items.len + 1);
+        const budget = if (max_bytes > header_reserve) max_bytes - header_reserve else max_bytes;
+        if (paths.items.len > 0 and pending_bytes + size > budget) {
+            if (!flushChunk(allocator, root_text, out_dir, stem, &chunk_index, paths.items, sizes.items, &chunks_json, &objects_json, &total_objects)) {
+                return false;
+            }
+            pending_bytes = 0;
+            chunk_offset = 0;
+            paths.clearRetainingCapacity();
+            sizes.clearRetainingCapacity();
+        }
+        paths.append(allocator, rel) catch return false;
+        sizes.append(allocator, size) catch return false;
+        pending_bytes += size;
+        total_bytes += size;
+        if (!first_object_total) {
+            objects_json.append(allocator, ',') catch return false;
+        }
+        first_object_total = false;
+        appendEscaped(&objects_json, allocator, line) catch return false;
+        const entry = std.fmt.allocPrint(allocator, ":{{\"chunk\":{d},\"offset\":{d},\"length\":{d}}}", .{ chunk_index, chunk_offset, size }) catch return false;
+        objects_json.appendSlice(allocator, entry) catch return false;
+        chunk_offset += size;
+        if (newline >= list_bytes.len) break;
+    }
+    if (paths.items.len > 0) {
+        if (!flushChunk(allocator, root_text, out_dir, stem, &chunk_index, paths.items, sizes.items, &chunks_json, &objects_json, &total_objects)) {
+            return false;
+        }
+    }
+    chunks_json.append(allocator, ']') catch return false;
+    objects_json.append(allocator, '}') catch return false;
+
+    var manifest: std.ArrayList(u8) = .empty;
+    defer manifest.deinit(allocator);
+    const head = std.fmt.allocPrint(
+        allocator,
+        "{{\"version\":1,\"kind\":\"holoset\",\"id\":\"{s}\",\"chunk_limit\":{d},\"chunks\":",
+        .{ stem, max_bytes },
+    ) catch return false;
+    manifest.appendSlice(allocator, head) catch return false;
+    manifest.appendSlice(allocator, chunks_json.items) catch return false;
+    manifest.appendSlice(allocator, ",\"objects\":") catch return false;
+    manifest.appendSlice(allocator, objects_json.items) catch return false;
+    const tail = std.fmt.allocPrint(
+        allocator,
+        ",\"counts\":{{\"chunks\":{d},\"objects\":{d},\"bytes\":{d}}}}}",
+        .{ chunk_index, total_objects, total_bytes },
+    ) catch return false;
+    manifest.appendSlice(allocator, tail) catch return false;
+
+    const out_sentinel = allocSentinel(allocator, items[4]) orelse return false;
+    defer allocator.free(out_sentinel);
+    const file = fopen(out_sentinel.ptr, "wb") orelse {
+        std.debug.print("holoset-pack: cannot write {s}\n", .{items[4]});
+        return false;
+    };
+    const written = fwrite(manifest.items.ptr, 1, manifest.items.len, file);
+    const closed = fclose(file);
+    if (written != manifest.items.len or closed != 0) {
+        std.debug.print("holoset-pack: short write\n", .{});
+        return false;
+    }
+    var out_buf: [256]u8 = undefined;
+    const summary = std.fmt.bufPrint(&out_buf, "{{\"packed\":true,\"chunks\":{d},\"objects\":{d},\"bytes\":{d}}}\n", .{ chunk_index, total_objects, total_bytes }) catch return false;
+    emitRaw(summary);
+    return true;
+}
+
+fn flushChunk(
+    allocator: std.mem.Allocator,
+    root: []const u8,
+    out_dir: []const u8,
+    stem: []const u8,
+    chunk_index: *usize,
+    paths: []const []const u8,
+    sizes: []const usize,
+    chunks_json: *std.ArrayList(u8),
+    objects_json: *std.ArrayList(u8),
+    total_objects: *usize,
+) bool {
+    _ = objects_json;
+    const name = std.fmt.allocPrint(allocator, "{s}.part-{d:0>4}.chunk", .{ stem, chunk_index.* }) catch return false;
+    defer allocator.free(name);
+    const full_text = std.fmt.allocPrint(allocator, "{s}/{s}", .{ out_dir, name }) catch return false;
+    const full = allocSentinel(allocator, full_text) orelse return false;
+    defer allocator.free(full);
+
+    var entries = allocator.alloc(HoloChunkEntry, paths.len) catch return false;
+    defer allocator.free(entries);
+    var name_sentinels = allocator.alloc([:0]u8, paths.len) catch return false;
+    defer {
+        for (name_sentinels) |sentinel| allocator.free(sentinel);
+        allocator.free(name_sentinels);
+    }
+    var buffers = allocator.alloc([]u8, paths.len) catch return false;
+    var loaded: usize = 0;
+    defer {
+        for (buffers[0..loaded]) |buffer| allocator.free(buffer);
+        allocator.free(buffers);
+    }
+    for (paths, 0..) |rel, i| {
+        name_sentinels[i] = allocSentinel(allocator, rel) orelse return false;
+        const file_text = std.fmt.allocPrint(allocator, "{s}/{s}", .{ root, rel }) catch return false;
+        const file = allocSentinel(allocator, file_text) orelse return false;
+        const bytes = readFileBytesLimited(allocator, file, sizes[i]) orelse {
+            allocator.free(file);
+            return false;
+        };
+        allocator.free(file);
+        buffers[i] = bytes;
+        loaded += 1;
+        entries[i] = .{ .path = name_sentinels[i].ptr, .data = bytes.ptr, .len = bytes.len };
+    }
+    var error_buf: [1024]u8 = undefined;
+    if (holo_chunk_write(full.ptr, entries.ptr, entries.len, &error_buf, error_buf.len) != 0) {
+        std.debug.print("holoset-pack: chunk {s} failed: {s}\n", .{ name, std.mem.sliceTo(&error_buf, 0) });
+        return false;
+    }
+    const chunk_size = fileSizeOf(full) orelse return false;
+    const chunk_bytes = readFileBytesLimited(allocator, full, chunk_size) orelse return false;
+    defer allocator.free(chunk_bytes);
+    var digest: [65]u8 = undefined;
+    holo_sha256_hex(chunk_bytes.ptr, chunk_bytes.len, &digest);
+    if (chunk_index.* > 0) {
+        chunks_json.append(allocator, ',') catch return false;
+    }
+    const entry_json = std.fmt.allocPrint(
+        allocator,
+        "{{\"path\":\"{s}\",\"bytes\":{d},\"sha256\":\"{s}\"}}",
+        .{ name, chunk_size, std.mem.sliceTo(&digest, 0) },
+    ) catch return false;
+    defer allocator.free(entry_json);
+    chunks_json.appendSlice(allocator, entry_json) catch return false;
+    total_objects.* += paths.len;
+    chunk_index.* += 1;
+    return true;
+}
+
+fn cmdHolosetVerify(items: [][:0]const u8) bool {
+    if (items.len < 3) {
+        std.debug.print("holoset-verify: usage: holotheca holoset-verify <manifest.holoset>\n", .{});
+        return false;
+    }
+    const allocator = std.heap.page_allocator;
+    const path = allocSentinel(allocator, items[2]) orelse return false;
+    defer allocator.free(path);
+    const bytes = readFileBytesLimited(allocator, path, 64 * 1024 * 1024) orelse {
+        std.debug.print("holoset-verify: cannot read {s}\n", .{items[2]});
+        return false;
+    };
+    defer allocator.free(bytes);
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch {
+        std.debug.print("holoset-verify: manifest is not valid JSON\n", .{});
+        return false;
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) {
+        std.debug.print("holoset-verify: manifest is not an object\n", .{});
+        return false;
+    }
+    const chunks_value = parsed.value.object.get("chunks") orelse {
+        std.debug.print("holoset-verify: manifest has no chunks\n", .{});
+        return false;
+    };
+    if (chunks_value != .array) {
+        std.debug.print("holoset-verify: chunks is not an array\n", .{});
+        return false;
+    }
+    const dir = std.fs.path.dirname(items[2]) orelse ".";
+    var failures: usize = 0;
+    var checked: usize = 0;
+    for (chunks_value.array.items, 0..) |chunk, index| {
+        if (chunk != .object) {
+            std.debug.print("holoset-verify: chunk {d} is not an object\n", .{index});
+            failures += 1;
+            continue;
+        }
+        const name_value = chunk.object.get("path") orelse {
+            failures += 1;
+            continue;
+        };
+        if (name_value != .string) {
+            failures += 1;
+            continue;
+        }
+        const joined = std.fs.path.join(allocator, &.{ dir, name_value.string }) catch return false;
+        defer allocator.free(joined);
+        const full = allocSentinel(allocator, joined) orelse return false;
+        defer allocator.free(full);
+        var error_buf: [1024]u8 = undefined;
+        var ok = true;
+        if (holo_chunk_verify(full.ptr, &error_buf, error_buf.len) != 0) {
+            std.debug.print("holoset-verify: {s}: {s}\n", .{ name_value.string, std.mem.sliceTo(&error_buf, 0) });
+            ok = false;
+        }
+        if (ok) {
+            if (chunk.object.get("bytes")) |size_value| {
+                if (size_value == .integer) {
+                    const actual = fileSizeOf(full) orelse 0;
+                    if (actual != @as(usize, @intCast(size_value.integer))) {
+                        std.debug.print("holoset-verify: {s}: size mismatch\n", .{name_value.string});
+                        ok = false;
+                    }
+                }
+            }
+        }
+        if (!ok) {
+            failures += 1;
+        } else {
+            checked += 1;
+        }
+    }
+    var out_buf: [256]u8 = undefined;
+    const summary = std.fmt.bufPrint(
+        &out_buf,
+        "{{\"verified\":{s},\"chunks_ok\":{d},\"failures\":{d}}}\n",
+        .{ if (failures == 0) "true" else "false", checked, failures },
+    ) catch return false;
+    emitRaw(summary);
+    return failures == 0;
+}
 fn cmdVerifySig(items: [][:0]const u8) bool {
     if (items.len < 4) {
         std.debug.print("verify-sig: usage: holotheca verify-sig <public-key-hex> <file>\n", .{});
@@ -1645,6 +1985,10 @@ pub fn main(init: std.process.Init) !void {
         cmdPublicKey(items)
     else if (std.mem.eql(u8, command, "sign"))
         cmdSign(items)
+    else if (std.mem.eql(u8, command, "holoset-pack"))
+        cmdHolosetPack(items)
+    else if (std.mem.eql(u8, command, "holoset-verify"))
+        cmdHolosetVerify(items)
     else if (std.mem.eql(u8, command, "sign-hex"))
         cmdSignHex(items)
     else if (std.mem.eql(u8, command, "verify-sig"))
