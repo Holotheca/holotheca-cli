@@ -41,7 +41,7 @@ extern fn holo_registry_select(
 ) c_int;
 extern fn holo_registry_free_response(response: ?[*]u8) void;
 
-extern fn fopen(path: [*:0]const u8, mode: [*:0]const u8) ?*anyopaque;
+extern fn holo_fopen(path: [*:0]const u8, mode: [*:0]const u8) ?*anyopaque;
 extern fn fseek(stream: ?*anyopaque, offset: c_long, whence: c_int) c_int;
 extern fn ftell(stream: ?*anyopaque) c_long;
 extern fn fread(ptr: [*]u8, size: usize, count: usize, stream: ?*anyopaque) usize;
@@ -62,7 +62,7 @@ fn readFileBytes(allocator: std.mem.Allocator, path: [:0]const u8) ?[]u8 {
 }
 
 fn readFileBytesLimited(allocator: std.mem.Allocator, path: [:0]const u8, limit: usize) ?[]u8 {
-    const handle = fopen(path.ptr, "rb") orelse return null;
+    const handle = holo_fopen(path.ptr, "rb") orelse return null;
     defer _ = fclose(handle);
     if (fseek(handle, 0, SEEK_END) != 0) return null;
     const size = ftell(handle);
@@ -359,7 +359,7 @@ fn cmdSignHex(items: [][:0]const u8) bool {
 extern fn fwrite(ptr: [*]const u8, size: usize, count: usize, stream: ?*anyopaque) usize;
 
 fn fileSizeOf(path: [:0]const u8) ?usize {
-    const handle = fopen(path.ptr, "rb") orelse return null;
+    const handle = holo_fopen(path.ptr, "rb") orelse return null;
     defer _ = fclose(handle);
     if (fseek(handle, 0, SEEK_END) != 0) return null;
     const size = ftell(handle);
@@ -516,7 +516,7 @@ fn cmdHolosetPack(items: [][:0]const u8) bool {
 
     const out_sentinel = allocSentinel(allocator, items[4]) orelse return false;
     defer allocator.free(out_sentinel);
-    const file = fopen(out_sentinel.ptr, "wb") orelse {
+    const file = holo_fopen(out_sentinel.ptr, "wb") orelse {
         std.debug.print("holoset-pack: cannot write {s}\n", .{items[4]});
         return false;
     };
@@ -687,7 +687,7 @@ fn cmdHolosetCat(items: [][:0]const u8) bool {
     if (out_path) |path_text| {
         const path = allocSentinel(allocator, path_text) orelse return false;
         defer allocator.free(path);
-        const file = fopen(path.ptr, "wb") orelse {
+        const file = holo_fopen(path.ptr, "wb") orelse {
             std.debug.print("holoset-cat: cannot write {s}\n", .{path_text});
             return false;
         };
