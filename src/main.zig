@@ -135,6 +135,7 @@ extern fn holo_store_build_index(dir: [*:0]const u8, error_out: [*]u8, error_len
 extern fn holo_store_has_index(store: ?*anyopaque) c_int;
 extern fn holo_store_build_text_index(dir: [*:0]const u8, key: [*:0]const u8, error_out: [*]u8, error_len: usize) c_int;
 extern fn holo_store_has_text_index(store: ?*anyopaque) c_int;
+extern fn holo_store_edge_prop_string(store: ?*anyopaque, src: [*:0]const u8, label: [*:0]const u8, dst: [*:0]const u8, key: [*:0]const u8) ?[*:0]const u8;
 extern fn holo_sql_run(store: ?*anyopaque, sql: [*:0]const u8, out: [*]u8, out_cap: usize, error_out: [*]u8, error_len: usize) c_int;
 
 const HoloAlignResult = extern struct {
@@ -208,6 +209,7 @@ fn usage() void {
         \\  holotheca store-index <store-dir>
         \\  holotheca store-text-index <store-dir> [property]
         \\  holotheca store-prop <store-dir> <id> <key>
+        \\  holotheca store-edge-prop <store-dir> <src> <label> <dst> <key>
         \\  holotheca sql <store-dir> "SELECT ... FROM nodes ..."
         \\  holotheca align <haystack-file> <needle> [--min <bp>]
         \\  holotheca verify-sig <public-key-hex> <file>
@@ -732,6 +734,42 @@ fn cmdStoreIndex(items: [][:0]const u8) bool {
         return false;
     }
     emitRaw("{\"indexed\":true}\n");
+    return true;
+}
+fn cmdStoreEdgeProp(items: [][:0]const u8) bool {
+    if (items.len < 7) {
+        std.debug.print("store-edge-prop: usage: holotheca store-edge-prop <dir> <src> <label> <dst> <key>\n", .{});
+        return false;
+    }
+    const allocator = std.heap.page_allocator;
+    const dir = allocSentinel(allocator, items[2]) orelse return false;
+    defer allocator.free(dir);
+    const src = allocSentinel(allocator, items[3]) orelse return false;
+    defer allocator.free(src);
+    const label = allocSentinel(allocator, items[4]) orelse return false;
+    defer allocator.free(label);
+    const dst = allocSentinel(allocator, items[5]) orelse return false;
+    defer allocator.free(dst);
+    const key = allocSentinel(allocator, items[6]) orelse return false;
+    defer allocator.free(key);
+    var error_buf: [1024]u8 = undefined;
+    const store = holo_store_open(dir.ptr, &error_buf, error_buf.len);
+    if (store == null) {
+        std.debug.print("store-edge-prop: {s}\n", .{std.mem.sliceTo(&error_buf, 0)});
+        return false;
+    }
+    defer holo_store_free(store);
+    const value = holo_store_edge_prop_string(store, src.ptr, label.ptr, dst.ptr, key.ptr);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(allocator);
+    out.appendSlice(allocator, "{\"value\":") catch return false;
+    if (value) |text| {
+        appendEscaped(&out, allocator, std.mem.span(text)) catch return false;
+    } else {
+        out.appendSlice(allocator, "null") catch return false;
+    }
+    out.appendSlice(allocator, "}\n") catch return false;
+    emitRaw(out.items);
     return true;
 }
 fn cmdStoreTextIndex(items: [][:0]const u8) bool {
@@ -1387,6 +1425,45 @@ fn cmdQuery(args: []const [:0]const u8) bool {
             if (out_len >= 4) {
                 emitCount(readU32(value[0..4]));
             }
+            holo_registry_free_response(value);
+        }
+        return true;
+    }
+
+    if (std.mem.eql(u8, op, "align")) {
+        const needle_value = root.get("needle") orelse {
+            std.debug.print("query: missing needle\n", .{});
+            return false;
+        };
+        const haystack_value = root.get("haystack") orelse {
+            std.debug.print("query: missing haystack\n", .{});
+            return false;
+        };
+        if (needle_value != .string or haystack_value != .string) {
+            std.debug.print("query: needle and haystack must be strings\n", .{});
+            return false;
+        }
+        var list: std.ArrayList(u8) = .empty;
+        defer list.deinit(allocator);
+        list.appendSlice(allocator, "{\"needle\":") catch return false;
+        appendEscaped(&list, allocator, needle_value.string) catch return false;
+        list.appendSlice(allocator, ",\"haystack\":") catch return false;
+        appendEscaped(&list, allocator, haystack_value.string) catch return false;
+        if (root.get("min")) |min_value| {
+            if (min_value == .integer) {
+                var number: [32]u8 = undefined;
+                const text = std.fmt.bufPrint(&number, ",\"min\":{d}", .{min_value.integer}) catch return false;
+                list.appendSlice(allocator, text) catch return false;
+            }
+        }
+        list.appendSlice(allocator, "}") catch return false;
+        if (!callOpChecked(registry, 0, "align", list.items, required, &out, &out_len)) return false;
+        if (out) |value| {
+            var header: [64]u8 = undefined;
+            const prefix = std.fmt.bufPrint(&header, "{{\"op\":\"align\",\"result\":", .{}) catch return false;
+            emitRaw(prefix);
+            emitRaw(value[0..out_len]);
+            emitRaw("}\n");
             holo_registry_free_response(value);
         }
         return true;
@@ -2339,6 +2416,8 @@ pub fn main(init: std.process.Init) !void {
         cmdAlign(items)
     else if (std.mem.eql(u8, command, "sql"))
         cmdSql(items)
+    else if (std.mem.eql(u8, command, "store-edge-prop"))
+        cmdStoreEdgeProp(items)
     else if (std.mem.eql(u8, command, "store-text-index"))
         cmdStoreTextIndex(items)
     else if (std.mem.eql(u8, command, "store-index"))
