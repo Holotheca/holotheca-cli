@@ -304,15 +304,23 @@ fn cmdVerifySig(items: [][:0]const u8) bool {
     }
     return true;
 }
+// Loading a lock without a trust anchor verifies nothing; say so instead of
+// looking successful.
+fn applyTrust(registry: ?*anyopaque, path: [:0]const u8) void {
+    if (g_allow_unsigned) {
+        return;
+    }
+    if (g_public_key) |*key| {
+        _ = holo_registry_set_public_key(registry, @ptrCast(key));
+    } else {
+        std.debug.print("load {s}: unsigned mode (no public key configured); signatures are not verified\n", .{path});
+    }
+}
 // Every command that takes plugin paths also accepts a plugins.lock file.
 fn loadSource(registry: ?*anyopaque, path: [:0]const u8) bool {
     if (std.mem.endsWith(u8, path, ".lock")) {
         var error_buf: [1024]u8 = undefined;
-        if (!g_allow_unsigned) {
-            if (g_public_key) |*key| {
-                _ = holo_registry_set_public_key(registry, @ptrCast(key));
-            }
-        }
+        applyTrust(registry, path);
         const rc = holo_registry_load_lock(registry, path.ptr, &error_buf, error_buf.len);
         if (rc != 0) {
             std.debug.print("load {s} failed ({d}): {s}\n", .{
@@ -1129,6 +1137,7 @@ fn cmdLock(args: []const [:0]const u8) bool {
     const registry = holo_registry_new() orelse return false;
     defer holo_registry_free(registry);
 
+    applyTrust(registry, args[2]);
     var error_buf: [1024]u8 = undefined;
     const rc = holo_registry_load_lock(registry, args[2].ptr, &error_buf, error_buf.len);
     if (rc != 0) {
