@@ -105,8 +105,14 @@ $ holotheca query text.dll unit-demo '{"op":"filter","needle":"abc","text":"abca
 ```
 
 On Windows PowerShell 5.1, embedded double quotes in native arguments are
-mangled by the shell; the conformance suite escapes them explicitly. Prefer a
-unit assertion (below) or a POSIX shell for filter examples.
+mangled by the shell. Write the request to a file and pass `@path` instead:
+
+```
+holotheca query text.dll unit-demo @request.json
+```
+
+`@file` reads up to 1 MiB; a missing file is reported as
+`cannot read request file <path>`.
 
 `--require` gates the call on the plugin's **effective** capability set
 (`declared ∩ observed`). A declared but unobserved capability is refused:

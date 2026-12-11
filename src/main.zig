@@ -39,6 +39,38 @@ extern fn holo_registry_select(
     error_len: usize,
 ) c_int;
 extern fn holo_registry_free_response(response: ?[*]u8) void;
+
+extern fn fopen(path: [*:0]const u8, mode: [*:0]const u8) ?*anyopaque;
+extern fn fseek(stream: ?*anyopaque, offset: c_long, whence: c_int) c_int;
+extern fn ftell(stream: ?*anyopaque) c_long;
+extern fn fread(ptr: [*]u8, size: usize, count: usize, stream: ?*anyopaque) usize;
+extern fn fclose(stream: ?*anyopaque) c_int;
+
+const SEEK_SET: c_int = 0;
+const SEEK_END: c_int = 2;
+const MAX_REQUEST_BYTES: usize = 1024 * 1024;
+
+fn allocSentinel(allocator: std.mem.Allocator, text: []const u8) ?[:0]u8 {
+    const buffer = allocator.allocSentinel(u8, text.len, 0) catch return null;
+    @memcpy(buffer[0..text.len], text);
+    return buffer;
+}
+
+fn readFileBytes(allocator: std.mem.Allocator, path: [:0]const u8) ?[]u8 {
+    const handle = fopen(path.ptr, "rb") orelse return null;
+    defer _ = fclose(handle);
+    if (fseek(handle, 0, SEEK_END) != 0) return null;
+    const size = ftell(handle);
+    if (size < 0 or size > MAX_REQUEST_BYTES) return null;
+    if (fseek(handle, 0, SEEK_SET) != 0) return null;
+    const buffer = allocator.alloc(u8, @intCast(size)) catch return null;
+    const read = fread(buffer.ptr, 1, buffer.len, handle);
+    if (read != buffer.len) {
+        allocator.free(buffer);
+        return null;
+    }
+    return buffer;
+}
 extern fn holo_registry_open_unit(registry: ?*anyopaque, unit_root: [*:0]const u8, error_out: [*]u8, error_len: usize) c_int;
 extern fn holo_registry_unit_id(registry: ?*anyopaque) ?[*:0]const u8;
 extern fn holo_registry_unit_driver(registry: ?*anyopaque) ?[*:0]const u8;
@@ -107,7 +139,7 @@ fn usage() void {
         \\  holotheca pack <unit-root> <out.holo> [--zip64]
         \\  holotheca unpack <file.holo> <dest-dir>
         \\  holotheca plugins <plugin.dll>...
-        \\  holotheca query <plugin.dll> <unit-root> <json-request> [--require <capability>]
+        \\  holotheca query <plugin.dll> <unit-root> <json-request|@file> [--require <capability>]
         \\
     , .{});
 }
@@ -393,7 +425,24 @@ fn cmdQuery(args: []const [:0]const u8) bool {
     }
 
     const allocator = std.heap.page_allocator;
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, args[4], .{}) catch {
+    // "@path" reads the request from a file; this avoids shell quoting on
+    // Windows, where embedded double quotes in native arguments get mangled.
+    var request_from_file: ?[]u8 = null;
+    defer if (request_from_file) |bytes| allocator.free(bytes);
+    const request_text: []const u8 = if (args[4].len > 0 and args[4][0] == '@') blk: {
+        const path = allocSentinel(allocator, args[4][1..]) orelse {
+            std.debug.print("query: out of memory\n", .{});
+            return false;
+        };
+        defer allocator.free(path);
+        const bytes = readFileBytes(allocator, path) orelse {
+            std.debug.print("query: cannot read request file {s}\n", .{args[4][1..]});
+            return false;
+        };
+        request_from_file = bytes;
+        break :blk bytes;
+    } else args[4];
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, request_text, .{}) catch {
         std.debug.print("query: request is not valid JSON\n", .{});
         return false;
     };
