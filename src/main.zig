@@ -164,7 +164,7 @@ fn usage() void {
         \\  holotheca sign <secret-key-hex> <file>
         \\  holotheca sign-hex <secret-key-hex> <file>   (prints the 128-hex signature)
         \\  holotheca verify-sig <public-key-hex> <file>
-        \\  global: --public-key <hex>  --allow-unsigned (lock loading)
+        \\  global: --public-key <hex> | --publishers <file>  --allow-unsigned (lock loading)
         \\
     , .{});
 }
@@ -203,6 +203,54 @@ fn load(registry: ?*anyopaque, path: [:0]const u8) bool {
     return true;
 }
 
+fn loadPublishers(allocator: std.mem.Allocator, path_text: []const u8) ?[32]u8 {
+    const path = allocSentinel(allocator, path_text) orelse return null;
+    defer allocator.free(path);
+    const bytes = readFileBytesLimited(allocator, path, 1024 * 1024) orelse {
+        std.debug.print("publishers: cannot read {s}\n", .{path_text});
+        return null;
+    };
+    defer allocator.free(bytes);
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch {
+        std.debug.print("publishers: {s} is not valid JSON\n", .{path_text});
+        return null;
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) {
+        std.debug.print("publishers: {s} is not an object\n", .{path_text});
+        return null;
+    }
+    const version = parsed.value.object.get("version") orelse {
+        std.debug.print("publishers: missing version\n", .{});
+        return null;
+    };
+    if (version != .integer or version.integer != 1) {
+        std.debug.print("publishers: unsupported version\n", .{});
+        return null;
+    }
+    const list = parsed.value.object.get("publishers") orelse {
+        std.debug.print("publishers: missing publishers array\n", .{});
+        return null;
+    };
+    if (list != .array or list.array.items.len != 1) {
+        std.debug.print("publishers: v0.x requires exactly one publisher\n", .{});
+        return null;
+    }
+    const entry = list.array.items[0];
+    if (entry != .object) {
+        std.debug.print("publishers: entry is not an object\n", .{});
+        return null;
+    }
+    const key_value = entry.object.get("public_key") orelse {
+        std.debug.print("publishers: entry has no public_key\n", .{});
+        return null;
+    };
+    if (key_value != .string) {
+        std.debug.print("publishers: public_key is not a string\n", .{});
+        return null;
+    }
+    return parseKey(key_value.string);
+}
 fn parseKey(hex: []const u8) ?[32]u8 {
     if (hex.len != 64) {
         return null;
@@ -1522,6 +1570,18 @@ pub fn main(init: std.process.Init) !void {
         const text = args.items[flag_index];
         if (flag_index >= 2 and std.mem.eql(u8, text, "--allow-unsigned")) {
             g_allow_unsigned = true;
+            continue;
+        }
+        if (flag_index >= 2 and std.mem.eql(u8, text, "--publishers")) {
+            if (flag_index + 1 >= args.items.len) {
+                std.debug.print("--publishers needs a file path\n", .{});
+                std.process.exit(1);
+            }
+            flag_index += 1;
+            g_public_key = loadPublishers(allocator, args.items[flag_index]) orelse {
+                std.debug.print("--publishers: rejected {s}\n", .{args.items[flag_index]});
+                std.process.exit(1);
+            };
             continue;
         }
         if (flag_index >= 2 and std.mem.eql(u8, text, "--public-key")) {

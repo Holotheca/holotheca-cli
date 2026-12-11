@@ -121,6 +121,10 @@ mangled by the shell. Write the request to a file and pass `@path` instead:
 holotheca query text.dll unit-demo @request.json
 ```
 
+The trust anchor can also come from a `publishers.json` file (see
+`holotheca-spec/docs/publishers-v1.md`): `--publishers publishers.json`.
+v0.x requires exactly one publisher; more is an error, not a first-match.
+
 `holotheca lock` reports whether a trust anchor was in effect:
 `{"loaded":2,"signed":true,"ids":[...]}`. `signed` is about the loader, not the files:
 it is `true` only when a public key was configured and every signature verified.
