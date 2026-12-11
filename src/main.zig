@@ -136,6 +136,14 @@ extern fn holo_store_has_index(store: ?*anyopaque) c_int;
 extern fn holo_store_build_text_index(dir: [*:0]const u8, key: [*:0]const u8, error_out: [*]u8, error_len: usize) c_int;
 extern fn holo_store_has_text_index(store: ?*anyopaque) c_int;
 extern fn holo_sql_run(store: ?*anyopaque, sql: [*:0]const u8, out: [*]u8, out_cap: usize, error_out: [*]u8, error_len: usize) c_int;
+
+const HoloAlignResult = extern struct {
+    start: usize,
+    end: usize,
+    ratio: u32,
+    status: c_int,
+};
+extern fn holo_align(haystack: [*:0]const u8, needle: [*:0]const u8, min_ratio: c_uint, out: *HoloAlignResult) c_int;
 extern fn holo_store_find_prop(store: ?*anyopaque, key: [*:0]const u8, value: [*:0]const u8, out: ?[*]usize, cap: usize) usize;
 extern fn holo_sig_verify_file(public_key: [*]const u8, file: [*:0]const u8) c_int;
 
@@ -201,6 +209,7 @@ fn usage() void {
         \\  holotheca store-text-index <store-dir> [property]
         \\  holotheca store-prop <store-dir> <id> <key>
         \\  holotheca sql <store-dir> "SELECT ... FROM nodes ..."
+        \\  holotheca align <haystack-file> <needle> [--min <bp>]
         \\  holotheca verify-sig <public-key-hex> <file>
         \\  global: --public-key <hex> | --publishers <file>  --allow-unsigned (lock loading)
         \\
@@ -643,6 +652,46 @@ fn cmdStoreStat(items: [][:0]const u8) bool {
     return true;
 }
 
+fn cmdAlign(items: [][:0]const u8) bool {
+    if (items.len < 4) {
+        std.debug.print("align: usage: holotheca align <haystack-file> <needle> [--min <bp>]\n", .{});
+        return false;
+    }
+    const allocator = std.heap.page_allocator;
+    const path = allocSentinel(allocator, items[2]) orelse return false;
+    defer allocator.free(path);
+    const bytes = readFileBytesLimited(allocator, path, 64 * 1024 * 1024) orelse {
+        std.debug.print("align: cannot read {s}\n", .{items[2]});
+        return false;
+    };
+    defer allocator.free(bytes);
+    const haystack = allocSentinel(allocator, bytes) orelse return false;
+    defer allocator.free(haystack);
+    const needle = allocSentinel(allocator, items[3]) orelse return false;
+    defer allocator.free(needle);
+    var min_ratio: c_uint = 8000;
+    var index: usize = 4;
+    while (index < items.len) : (index += 1) {
+        if (std.mem.eql(u8, items[index], "--min") and index + 1 < items.len) {
+            min_ratio = std.fmt.parseInt(u16, items[index + 1], 10) catch 8000;
+            index += 1;
+        }
+    }
+    var result = HoloAlignResult{ .start = 0, .end = 0, .ratio = 0, .status = 2 };
+    if (holo_align(haystack.ptr, needle.ptr, min_ratio, &result) != 0) {
+        std.debug.print("align: invalid arguments\n", .{});
+        return false;
+    }
+    const status = switch (result.status) {
+        0 => "exact",
+        1 => "fuzzy",
+        else => "ungrounded",
+    };
+    var out: [256]u8 = undefined;
+    const text = std.fmt.bufPrint(&out, "{{\"status\":\"{s}\",\"ratio\":{d},\"start\":{d},\"end\":{d}}}\n", .{ status, result.ratio, result.start, result.end }) catch return false;
+    emitRaw(text);
+    return true;
+}
 fn cmdSql(items: [][:0]const u8) bool {
     if (items.len < 4) {
         std.debug.print("sql: usage: holotheca sql <store-dir> \"SELECT ... FROM nodes ...\"\n", .{});
@@ -2286,6 +2335,8 @@ pub fn main(init: std.process.Init) !void {
         cmdHolosetPack(items)
     else if (std.mem.eql(u8, command, "store-stat"))
         cmdStoreStat(items)
+    else if (std.mem.eql(u8, command, "align"))
+        cmdAlign(items)
     else if (std.mem.eql(u8, command, "sql"))
         cmdSql(items)
     else if (std.mem.eql(u8, command, "store-text-index"))
