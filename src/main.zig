@@ -117,6 +117,7 @@ const HoloChunkEntry = extern struct {
 
 extern fn holo_chunk_write(chunk_path: [*:0]const u8, entries: [*]const HoloChunkEntry, count: usize, error_out: [*]u8, error_len: usize) c_int;
 extern fn holo_chunk_verify(chunk_path: [*:0]const u8, error_out: [*]u8, error_len: usize) c_int;
+extern fn holo_chunk_read_at(chunk_path: [*:0]const u8, offset: usize, len: usize, data_out: *?[*]u8, out_len: *usize, error_out: [*]u8, error_len: usize) c_int;
 extern fn holo_sha256_hex(data: [*]const u8, len: usize, out_hex: [*]u8) void;
 extern fn holo_sig_verify_file(public_key: [*]const u8, file: [*:0]const u8) c_int;
 
@@ -174,6 +175,7 @@ fn usage() void {
         \\  holotheca sign-hex <secret-key-hex> <file>   (prints the 128-hex signature)
         \\  holotheca holoset-pack <root> <files-list> <out.holoset> [--max-file-size <bytes>]
         \\  holotheca holoset-verify <manifest.holoset>
+        \\  holotheca holoset-cat <manifest.holoset> <object> [--out <file>]
         \\  holotheca verify-sig <public-key-hex> <file>
         \\  global: --public-key <hex> | --publishers <file>  --allow-unsigned (lock loading)
         \\
@@ -595,6 +597,85 @@ fn flushChunk(
     return true;
 }
 
+fn cmdHolosetCat(items: [][:0]const u8) bool {
+    if (items.len < 4) {
+        std.debug.print("holoset-cat: usage: holotheca holoset-cat <manifest.holoset> <object> [--out <file>]\n", .{});
+        return false;
+    }
+    const allocator = std.heap.page_allocator;
+    const manifest_path = allocSentinel(allocator, items[2]) orelse return false;
+    defer allocator.free(manifest_path);
+    const manifest_bytes = readFileBytesLimited(allocator, manifest_path, 64 * 1024 * 1024) orelse {
+        std.debug.print("holoset-cat: cannot read {s}\n", .{items[2]});
+        return false;
+    };
+    defer allocator.free(manifest_bytes);
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, manifest_bytes, .{}) catch {
+        std.debug.print("holoset-cat: manifest is not valid JSON\n", .{});
+        return false;
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) return false;
+    const objects = parsed.value.object.get("objects") orelse return false;
+    if (objects != .object) return false;
+    const entry = objects.object.get(items[3]) orelse {
+        std.debug.print("holoset-cat: manifest has no object {s}\n", .{items[3]});
+        return false;
+    };
+    if (entry != .object) return false;
+    const chunk_value = entry.object.get("chunk") orelse return false;
+    const offset_value = entry.object.get("offset") orelse return false;
+    const length_value = entry.object.get("length") orelse return false;
+    if (chunk_value != .integer or offset_value != .integer or length_value != .integer) return false;
+    const chunks = parsed.value.object.get("chunks") orelse return false;
+    if (chunks != .array) return false;
+    const chunk_index: usize = @intCast(chunk_value.integer);
+    if (chunk_index >= chunks.array.items.len) return false;
+    const chunk = chunks.array.items[chunk_index];
+    if (chunk != .object) return false;
+    const chunk_path_value = chunk.object.get("path") orelse return false;
+    if (chunk_path_value != .string) return false;
+
+    const dir = std.fs.path.dirname(items[2]) orelse ".";
+    const joined = std.fs.path.join(allocator, &.{ dir, chunk_path_value.string }) catch return false;
+    defer allocator.free(joined);
+    const full = allocSentinel(allocator, joined) orelse return false;
+    defer allocator.free(full);
+
+    var data: ?[*]u8 = null;
+    var out_len: usize = 0;
+    var error_buf: [1024]u8 = undefined;
+    if (holo_chunk_read_at(full.ptr, @intCast(offset_value.integer), @intCast(length_value.integer), &data, &out_len, &error_buf, error_buf.len) != 0) {
+        std.debug.print("holoset-cat: {s}\n", .{std.mem.sliceTo(&error_buf, 0)});
+        return false;
+    }
+    defer holo_registry_free_response(data);
+
+    var out_path: ?[]const u8 = null;
+    var arg_index: usize = 4;
+    while (arg_index < items.len) : (arg_index += 1) {
+        if (std.mem.eql(u8, items[arg_index], "--out") and arg_index + 1 < items.len) {
+            out_path = items[arg_index + 1];
+            arg_index += 1;
+        }
+    }
+    if (out_path) |path_text| {
+        const path = allocSentinel(allocator, path_text) orelse return false;
+        defer allocator.free(path);
+        const file = fopen(path.ptr, "wb") orelse {
+            std.debug.print("holoset-cat: cannot write {s}\n", .{path_text});
+            return false;
+        };
+        const written = fwrite(data.?, 1, out_len, file);
+        const closed = fclose(file);
+        if (written != out_len or closed != 0) return false;
+    } else {
+        if (out_len > 0) {
+            emitRaw((data.?)[0..out_len]);
+        }
+    }
+    return true;
+}
 fn cmdHolosetVerify(items: [][:0]const u8) bool {
     if (items.len < 3) {
         std.debug.print("holoset-verify: usage: holotheca holoset-verify <manifest.holoset>\n", .{});
@@ -1987,6 +2068,8 @@ pub fn main(init: std.process.Init) !void {
         cmdSign(items)
     else if (std.mem.eql(u8, command, "holoset-pack"))
         cmdHolosetPack(items)
+    else if (std.mem.eql(u8, command, "holoset-cat"))
+        cmdHolosetCat(items)
     else if (std.mem.eql(u8, command, "holoset-verify"))
         cmdHolosetVerify(items)
     else if (std.mem.eql(u8, command, "sign-hex"))
