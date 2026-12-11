@@ -115,12 +115,33 @@ holotheca query text.dll unit-demo @request.json
 `cannot read request file <path>`.
 
 `--require` gates the call on the plugin's **effective** capability set
-(`declared ∩ observed`). A declared but unobserved capability is refused:
+(`(declared ∩ observed) − absent`). A declared but unobserved capability is refused:
 
 ```
 $ holotheca query paged.dll unit-demo '{"op":"get_page","page":1}' --require text_search.v1
 query failed (3): capability "text_search.v1" is not effective
 ```
+
+`health` reports the whole chain — declared, observed, absent, effective — and
+never claims more than it probed:
+
+```json
+{"healthy":true,"unit":{"id":"unit-demo","driver":"driver-paged","status":"bound"},
+ "plugins":[{"id":"driver-paged",
+             "declared":["object_lookup.v1","text_search.v1"],
+             "observed":["object_lookup.v1"],
+             "absent":[],
+             "effective":["object_lookup.v1"]}]}
+```
+
+`absent` has two shapes on purpose:
+
+- `[]` — the plugin was asked and answered "nothing declared is unavailable
+  here" (a verified statement);
+- `"unknown"` — the plugin does not implement `absent` (ADR-0014), so the
+  absence of entries is **not** evidence of absence.
+
+An empty array and `"unknown"` mean different things; do not treat them alike.
 
 ## Capabilities
 
