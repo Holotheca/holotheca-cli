@@ -27,8 +27,14 @@ extern fn holo_registry_call_checked(
     required_capability: ?[*:0]const u8,
     args: ?[*]const u8,
     args_len: usize,
-    out: *?[*]u8,
+    out: ?*?[*]u8,
     out_len: *usize,
+    error_out: [*]u8,
+    error_len: usize,
+) c_int;
+extern fn holo_registry_select(
+    registry: ?*anyopaque,
+    capability: [*:0]const u8,
     error_out: [*]u8,
     error_len: usize,
 ) c_int;
@@ -89,6 +95,7 @@ fn usage() void {
         \\  holotheca unit <unit-root> <plugin.dll>...|<plugins.lock>
         \\  holotheca health <unit-root> <plugin.dll>...|<plugins.lock>
         \\  holotheca probe <unit-root> <plugin.dll>...|<plugins.lock>
+        \\  holotheca select <unit-root> <plugin.dll>...|<plugins.lock> --cap <capability>
         \\  holotheca validate <plugin|unit> <manifest.json>
         \\  holotheca lock <plugins.lock>
         \\  holotheca inspect <plugin.dll>
@@ -539,6 +546,65 @@ fn cmdProbe(args: []const [:0]const u8) bool {
     return all_ok;
 }
 
+fn cmdSelect(args: []const [:0]const u8) bool {
+    if (args.len < 5) {
+        usage();
+        return false;
+    }
+    var capability: ?[:0]const u8 = null;
+    var sources_end: usize = args.len;
+    var arg_index: usize = 3;
+    while (arg_index < args.len) : (arg_index += 1) {
+        if (std.mem.eql(u8, args[arg_index], "--cap")) {
+            if (arg_index + 1 >= args.len) {
+                std.debug.print("select: --cap needs a capability name\n", .{});
+                return false;
+            }
+            capability = args[arg_index + 1];
+            sources_end = arg_index;
+            break;
+        }
+    }
+    const wanted = capability orelse {
+        std.debug.print("select: --cap is required\n", .{});
+        return false;
+    };
+    if (sources_end <= 3) {
+        std.debug.print("select: at least one plugin is required\n", .{});
+        return false;
+    }
+
+    const registry = holo_registry_new() orelse return false;
+    defer holo_registry_free(registry);
+    _ = holo_registry_set_unit_root(registry, args[2].ptr);
+    var source_index: usize = 3;
+    while (source_index < sources_end) : (source_index += 1) {
+        if (!loadSource(registry, args[source_index])) return false;
+    }
+    if (!openUnit(registry, args[2])) return false;
+
+    var error_buf: [1024]u8 = undefined;
+    const selected = holo_registry_select(registry, wanted.ptr, &error_buf, error_buf.len);
+    if (selected < 0) {
+        std.debug.print("select failed: {s}\n", .{std.mem.sliceTo(&error_buf, 0)});
+        return false;
+    }
+
+    const id = holo_registry_plugin_id(registry, selected);
+    const allocator = std.heap.page_allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(allocator);
+    out.appendSlice(allocator, "{\"capability\":") catch return false;
+    appendJsonString(&out, allocator, std.mem.span(wanted.ptr));
+    out.appendSlice(allocator, ",\"plugin\":") catch return false;
+    appendJsonString(&out, allocator, if (id) |value| std.mem.span(value) else "");
+    var buffer: [48]u8 = undefined;
+    const tail = std.fmt.bufPrint(&buffer, ",\"index\":{d}}}", .{selected}) catch return false;
+    out.appendSlice(allocator, tail) catch return false;
+    emitResponse(out.items);
+    return true;
+}
+
 fn cmdLock(args: []const [:0]const u8) bool {
     if (args.len < 3) {
         usage();
@@ -910,6 +976,8 @@ pub fn main(init: std.process.Init) !void {
         cmdHealth(items)
     else if (std.mem.eql(u8, command, "probe"))
         cmdProbe(items)
+    else if (std.mem.eql(u8, command, "select"))
+        cmdSelect(items)
     else if (std.mem.eql(u8, command, "validate"))
         cmdValidate(items)
     else if (std.mem.eql(u8, command, "lock"))
