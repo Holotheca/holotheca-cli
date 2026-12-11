@@ -9,15 +9,18 @@ extern fn holo_registry_set_unit_root(registry: ?*anyopaque, root: [*:0]const u8
 extern fn holo_registry_add(registry: ?*anyopaque, path: [*:0]const u8, error_out: [*]u8, error_len: usize) c_int;
 extern fn holo_registry_count(registry: ?*anyopaque) c_int;
 extern fn holo_registry_describe(registry: ?*anyopaque, index: c_int) ?[*:0]const u8;
-extern fn holo_registry_query(
+extern fn holo_registry_call(
     registry: ?*anyopaque,
     index: c_int,
-    request: [*:0]const u8,
-    response: *?[*:0]u8,
+    op: [*:0]const u8,
+    args: ?[*]const u8,
+    args_len: usize,
+    out: *?[*]u8,
+    out_len: *usize,
     error_out: [*]u8,
     error_len: usize,
 ) c_int;
-extern fn holo_registry_free_response(response: ?[*:0]u8) void;
+extern fn holo_registry_free_response(response: ?[*]u8) void;
 extern fn holo_registry_open_unit(registry: ?*anyopaque, unit_root: [*:0]const u8, error_out: [*]u8, error_len: usize) c_int;
 extern fn holo_registry_unit_id(registry: ?*anyopaque) ?[*:0]const u8;
 extern fn holo_registry_unit_driver(registry: ?*anyopaque) ?[*:0]const u8;
@@ -136,14 +139,23 @@ fn loadSource(registry: ?*anyopaque, path: [:0]const u8) bool {
     return load(registry, path);
 }
 
-fn call(registry: ?*anyopaque, index: c_int, request: [:0]const u8) bool {
-    var response: ?[*:0]u8 = null;
+fn callOp(
+    registry: ?*anyopaque,
+    index: c_int,
+    op: [:0]const u8,
+    args: []const u8,
+    out: *?[*]u8,
+    out_len: *usize,
+) bool {
     var error_buf: [1024]u8 = undefined;
-    const rc = holo_registry_query(
+    const rc = holo_registry_call(
         registry,
         index,
-        request.ptr,
-        &response,
+        op.ptr,
+        if (args.len == 0) null else args.ptr,
+        args.len,
+        out,
+        out_len,
         &error_buf,
         error_buf.len,
     );
@@ -154,11 +166,51 @@ fn call(registry: ?*anyopaque, index: c_int, request: [:0]const u8) bool {
         });
         return false;
     }
-    if (response) |value| {
-        emitResponse(std.mem.span(value));
-        holo_registry_free_response(value);
-    }
     return true;
+}
+
+fn emitPage(page: u32, text: []const u8) void {
+    const allocator = std.heap.page_allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(allocator);
+    var header: [64]u8 = undefined;
+    const prefix = std.fmt.bufPrint(&header, "{{\"op\":\"get_page\",\"page\":{d},\"text\":", .{page}) catch return;
+    out.appendSlice(allocator, prefix) catch return;
+    appendJsonString(&out, allocator, text);
+    out.appendSlice(allocator, "}") catch return;
+    emitResponse(out.items);
+}
+
+fn emitCount(count: u32) void {
+    var buffer: [64]u8 = undefined;
+    const text = std.fmt.bufPrint(&buffer, "{{\"op\":\"filter\",\"count\":{d}}}", .{count}) catch return;
+    emitResponse(text);
+}
+
+fn emitTextOp(op: []const u8, text: []const u8) void {
+    const allocator = std.heap.page_allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(allocator);
+    out.appendSlice(allocator, "{\"op\":") catch return;
+    appendJsonString(&out, allocator, op);
+    out.appendSlice(allocator, ",\"text\":") catch return;
+    appendJsonString(&out, allocator, text);
+    out.appendSlice(allocator, "}") catch return;
+    emitResponse(out.items);
+}
+
+fn readU32(bytes: []const u8) u32 {
+    return @as(u32, bytes[0]) |
+        (@as(u32, bytes[1]) << 8) |
+        (@as(u32, bytes[2]) << 16) |
+        (@as(u32, bytes[3]) << 24);
+}
+
+fn putU32(bytes: []u8, value: u32) void {
+    bytes[0] = @truncate(value);
+    bytes[1] = @truncate(value >> 8);
+    bytes[2] = @truncate(value >> 16);
+    bytes[3] = @truncate(value >> 24);
 }
 
 fn cmdDemo(args: []const [:0]const u8) bool {
@@ -188,8 +240,41 @@ fn cmdDemo(args: []const [:0]const u8) bool {
             std.debug.print("plugin[{d}] {s}\n", .{ index, std.mem.span(value) });
         }
     }
-    if (!call(registry, 0, "{\"op\":\"get_page\",\"page\":2}")) return false;
-    if (!call(registry, 1, "{\"op\":\"filter\",\"text\":\"abcabc\",\"needle\":\"abc\"}")) return false;
+    if (!call(registry, 0, "get_page", &[_]u8{ 2, 0, 0, 0 })) return false;
+    const needle = "abc";
+    const text = "abcabc";
+    var filter_args: std.ArrayList(u8) = .empty;
+    defer filter_args.deinit(std.heap.page_allocator);
+    var length_bytes: [4]u8 = undefined;
+    putU32(&length_bytes, needle.len);
+    filter_args.appendSlice(std.heap.page_allocator, &length_bytes) catch return false;
+    filter_args.appendSlice(std.heap.page_allocator, needle) catch return false;
+    putU32(&length_bytes, text.len);
+    filter_args.appendSlice(std.heap.page_allocator, &length_bytes) catch return false;
+    filter_args.appendSlice(std.heap.page_allocator, text) catch return false;
+    if (!call(registry, 1, "filter", filter_args.items)) return false;
+    return true;
+}
+
+fn call(registry: ?*anyopaque, index: c_int, op: []const u8, args: []const u8) bool {
+    var out: ?[*]u8 = null;
+    var out_len: usize = 0;
+    var op_z: [32]u8 = undefined;
+    if (op.len >= op_z.len) return false;
+    @memcpy(op_z[0..op.len], op);
+    op_z[op.len] = 0;
+    const op_name: [:0]const u8 = op_z[0..op.len :0];
+    if (!callOp(registry, index, op_name, args, &out, &out_len)) return false;
+    if (out) |value| {
+        if (std.mem.eql(u8, op, "get_page")) {
+            emitPage(readU32(args[0..4]), value[0..out_len]);
+        } else if (std.mem.eql(u8, op, "filter")) {
+            if (out_len >= 4) emitCount(readU32(value[0..4]));
+        } else {
+            emitTextOp(op, value[0..out_len]);
+        }
+        holo_registry_free_response(value);
+    }
     return true;
 }
 
@@ -225,7 +310,103 @@ fn cmdQuery(args: []const [:0]const u8) bool {
     defer holo_registry_free(registry);
     _ = holo_registry_set_unit_root(registry, args[3].ptr);
     if (!load(registry, args[2])) return false;
-    return call(registry, 0, args[4]);
+
+    const allocator = std.heap.page_allocator;
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, args[4], .{}) catch {
+        std.debug.print("query: request is not valid JSON\n", .{});
+        return false;
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) {
+        std.debug.print("query: request must be a JSON object\n", .{});
+        return false;
+    }
+    const root = parsed.value.object;
+    const op_value = root.get("op") orelse {
+        std.debug.print("query: missing op\n", .{});
+        return false;
+    };
+    if (op_value != .string) {
+        std.debug.print("query: op must be a string\n", .{});
+        return false;
+    }
+    const op = op_value.string;
+    var out: ?[*]u8 = null;
+    var out_len: usize = 0;
+
+    if (std.mem.eql(u8, op, "get_page")) {
+        const page_value = root.get("page") orelse {
+            std.debug.print("query: missing page\n", .{});
+            return false;
+        };
+        if (page_value != .integer or page_value.integer < 0 or page_value.integer > 0xFFFFFFFF) {
+            std.debug.print("query: page must be a u32\n", .{});
+            return false;
+        }
+        const page: u32 = @intCast(page_value.integer);
+        var buffer: [4]u8 = undefined;
+        putU32(&buffer, page);
+        if (!callOp(registry, 0, "get_page", &buffer, &out, &out_len)) return false;
+        if (out) |value| {
+            emitPage(page, value[0..out_len]);
+            holo_registry_free_response(value);
+        }
+        return true;
+    }
+
+    if (std.mem.eql(u8, op, "filter")) {
+        const needle_value = root.get("needle") orelse {
+            std.debug.print("query: missing needle\n", .{});
+            return false;
+        };
+        const text_value = root.get("text") orelse {
+            std.debug.print("query: missing text\n", .{});
+            return false;
+        };
+        if (needle_value != .string or text_value != .string) {
+            std.debug.print("query: needle and text must be strings\n", .{});
+            return false;
+        }
+        const needle = needle_value.string;
+        const text = text_value.string;
+        var list: std.ArrayList(u8) = .empty;
+        defer list.deinit(allocator);
+        var length_bytes: [4]u8 = undefined;
+        putU32(&length_bytes, @intCast(needle.len));
+        list.appendSlice(allocator, &length_bytes) catch return false;
+        list.appendSlice(allocator, needle) catch return false;
+        putU32(&length_bytes, @intCast(text.len));
+        list.appendSlice(allocator, &length_bytes) catch return false;
+        list.appendSlice(allocator, text) catch return false;
+        if (!callOp(registry, 0, "filter", list.items, &out, &out_len)) return false;
+        if (out) |value| {
+            if (out_len >= 4) {
+                emitCount(readU32(value[0..4]));
+            }
+            holo_registry_free_response(value);
+        }
+        return true;
+    }
+
+    if (std.mem.eql(u8, op, "read")) {
+        const path_value = root.get("path") orelse {
+            std.debug.print("query: missing path\n", .{});
+            return false;
+        };
+        if (path_value != .string) {
+            std.debug.print("query: path must be a string\n", .{});
+            return false;
+        }
+        if (!callOp(registry, 0, "read", path_value.string, &out, &out_len)) return false;
+        if (out) |value| {
+            emitTextOp("read", value[0..out_len]);
+            holo_registry_free_response(value);
+        }
+        return true;
+    }
+
+    std.debug.print("query: unsupported op {s}\n", .{op});
+    return false;
 }
 
 fn cmdInspect(args: []const [:0]const u8) bool {
@@ -363,6 +544,9 @@ fn cmdHealth(args: []const [:0]const u8) bool {
         out.appendSlice(allocator, ",\"kind\":") catch return false;
         const kind = holo_registry_plugin_kind(registry, index);
         appendJsonString(&out, allocator, if (kind) |value| std.mem.span(value) else "");
+        // ADR-0011: v1 runs everything in-process; say so instead of implying
+        // an isolation tier that does not exist.
+        out.appendSlice(allocator, ",\"isolation\":\"none\"") catch return false;
 
         out.appendSlice(allocator, ",\"declared\":[") catch return false;
         const capability_count = holo_registry_plugin_capability_count(registry, index);
