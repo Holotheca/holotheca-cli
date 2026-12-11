@@ -131,6 +131,8 @@ extern fn holo_store_edge_count(store: ?*anyopaque) usize;
 extern fn holo_store_node_id(store: ?*anyopaque, index: usize) ?[*:0]const u8;
 extern fn holo_store_find_id(store: ?*anyopaque, id: [*:0]const u8) c_long;
 extern fn holo_store_prop_string(store: ?*anyopaque, index: usize, key: [*:0]const u8) ?[*:0]const u8;
+extern fn holo_store_build_index(dir: [*:0]const u8, error_out: [*]u8, error_len: usize) c_int;
+extern fn holo_store_has_index(store: ?*anyopaque) c_int;
 extern fn holo_sql_run(store: ?*anyopaque, sql: [*:0]const u8, out: [*]u8, out_cap: usize, error_out: [*]u8, error_len: usize) c_int;
 extern fn holo_store_find_prop(store: ?*anyopaque, key: [*:0]const u8, value: [*:0]const u8, out: ?[*]usize, cap: usize) usize;
 extern fn holo_sig_verify_file(public_key: [*]const u8, file: [*:0]const u8) c_int;
@@ -193,6 +195,7 @@ fn usage() void {
         \\  holotheca table-stat <file.csv>
         \\  holotheca store-stat <store-dir>
         \\  holotheca store-find <store-dir> <key> <value>
+        \\  holotheca store-index <store-dir>
         \\  holotheca store-prop <store-dir> <id> <key>
         \\  holotheca sql <store-dir> "SELECT ... FROM nodes ..."
         \\  holotheca verify-sig <public-key-hex> <file>
@@ -632,7 +635,7 @@ fn cmdStoreStat(items: [][:0]const u8) bool {
     }
     defer holo_store_free(store);
     var out: [256]u8 = undefined;
-    const text = std.fmt.bufPrint(&out, "{{\"nodes\":{d},\"edges\":{d}}}\n", .{ holo_store_node_count(store), holo_store_edge_count(store) }) catch return false;
+    const text = std.fmt.bufPrint(&out, "{{\"nodes\":{d},\"edges\":{d},\"indexed\":{s}}}\n", .{ holo_store_node_count(store), holo_store_edge_count(store), if (holo_store_has_index(store) != 0) "true" else "false" }) catch return false;
     emitRaw(text);
     return true;
 }
@@ -661,6 +664,22 @@ fn cmdSql(items: [][:0]const u8) bool {
         return false;
     }
     emitRaw(std.mem.sliceTo(out, 0));
+    return true;
+}
+fn cmdStoreIndex(items: [][:0]const u8) bool {
+    if (items.len < 3) {
+        std.debug.print("store-index: usage: holotheca store-index <store-dir>\n", .{});
+        return false;
+    }
+    const allocator = std.heap.page_allocator;
+    const dir = allocSentinel(allocator, items[2]) orelse return false;
+    defer allocator.free(dir);
+    var error_buf: [1024]u8 = undefined;
+    if (holo_store_build_index(dir.ptr, &error_buf, error_buf.len) != 0) {
+        std.debug.print("store-index: {s}\n", .{std.mem.sliceTo(&error_buf, 0)});
+        return false;
+    }
+    emitRaw("{\"indexed\":true}\n");
     return true;
 }
 fn cmdStoreProp(items: [][:0]const u8) bool {
@@ -2248,6 +2267,8 @@ pub fn main(init: std.process.Init) !void {
         cmdStoreStat(items)
     else if (std.mem.eql(u8, command, "sql"))
         cmdSql(items)
+    else if (std.mem.eql(u8, command, "store-index"))
+        cmdStoreIndex(items)
     else if (std.mem.eql(u8, command, "store-prop"))
         cmdStoreProp(items)
     else if (std.mem.eql(u8, command, "store-find"))
