@@ -119,6 +119,10 @@ extern fn holo_chunk_write(chunk_path: [*:0]const u8, entries: [*]const HoloChun
 extern fn holo_chunk_verify(chunk_path: [*:0]const u8, error_out: [*]u8, error_len: usize) c_int;
 extern fn holo_chunk_read_at(chunk_path: [*:0]const u8, offset: usize, len: usize, data_out: *?[*]u8, out_len: *usize, error_out: [*]u8, error_len: usize) c_int;
 extern fn holo_sha256_hex(data: [*]const u8, len: usize, out_hex: [*]u8) void;
+
+extern fn holo_table_open(path: [*:0]const u8, error_out: [*]u8, error_len: usize) ?*anyopaque;
+extern fn holo_table_rows(table: ?*anyopaque) usize;
+extern fn holo_table_free(table: ?*anyopaque) void;
 extern fn holo_sig_verify_file(public_key: [*]const u8, file: [*:0]const u8) c_int;
 
 var g_public_key: ?[32]u8 = null;
@@ -176,6 +180,7 @@ fn usage() void {
         \\  holotheca holoset-pack <root> <files-list> <out.holoset> [--max-file-size <bytes>]
         \\  holotheca holoset-verify <manifest.holoset>
         \\  holotheca holoset-cat <manifest.holoset> <object> [--out <file>]
+        \\  holotheca table-stat <file.csv>
         \\  holotheca verify-sig <public-key-hex> <file>
         \\  global: --public-key <hex> | --publishers <file>  --allow-unsigned (lock loading)
         \\
@@ -597,6 +602,26 @@ fn flushChunk(
     return true;
 }
 
+fn cmdTableStat(items: [][:0]const u8) bool {
+    if (items.len < 3) {
+        std.debug.print("table-stat: usage: holotheca table-stat <file.csv>\n", .{});
+        return false;
+    }
+    const allocator = std.heap.page_allocator;
+    const path = allocSentinel(allocator, items[2]) orelse return false;
+    defer allocator.free(path);
+    var error_buf: [1024]u8 = undefined;
+    const table = holo_table_open(path.ptr, &error_buf, error_buf.len);
+    if (table == null) {
+        std.debug.print("table-stat: {s}\n", .{std.mem.sliceTo(&error_buf, 0)});
+        return false;
+    }
+    defer holo_table_free(table);
+    var out: [256]u8 = undefined;
+    const text = std.fmt.bufPrint(&out, "{{\"rows\":{d}}}\n", .{holo_table_rows(table)}) catch return false;
+    emitRaw(text);
+    return true;
+}
 fn cmdHolosetCat(items: [][:0]const u8) bool {
     if (items.len < 4) {
         std.debug.print("holoset-cat: usage: holotheca holoset-cat <manifest.holoset> <object> [--out <file>]\n", .{});
@@ -2068,6 +2093,8 @@ pub fn main(init: std.process.Init) !void {
         cmdSign(items)
     else if (std.mem.eql(u8, command, "holoset-pack"))
         cmdHolosetPack(items)
+    else if (std.mem.eql(u8, command, "table-stat"))
+        cmdTableStat(items)
     else if (std.mem.eql(u8, command, "holoset-cat"))
         cmdHolosetCat(items)
     else if (std.mem.eql(u8, command, "holoset-verify"))

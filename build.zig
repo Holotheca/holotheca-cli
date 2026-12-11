@@ -52,7 +52,7 @@ pub fn build(b: *std.Build) void {
     });
     module.addCSourceFiles(.{
         .root = components_root,
-        .files = &.{ "src/json.c", "src/sha256.c", "src/zip.c", "src/sig.c", "src/set.c" },
+        .files = &.{ "src/json.c", "src/sha256.c", "src/zip.c", "src/sig.c", "src/set.c", "src/table.c" },
         .flags = &.{ "-fno-sanitize=all", "-std=c99" },
     });
 
