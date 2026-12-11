@@ -87,6 +87,13 @@ extern fn holo_registry_plugin_kind(registry: ?*anyopaque, index: c_int) ?[*:0]c
 extern fn holo_registry_plugin_capability_count(registry: ?*anyopaque, index: c_int) usize;
 extern fn holo_registry_plugin_capability(registry: ?*anyopaque, index: c_int, capability_index: usize) ?[*:0]const u8;
 extern fn holo_registry_plugin_observed_verified(registry: ?*anyopaque, index: c_int) c_int;
+
+extern fn holo_registry_absent(registry: ?*anyopaque, index: c_int, error_out: [*]u8, error_len: usize) c_int;
+extern fn holo_registry_plugin_absent_count(registry: ?*anyopaque, index: c_int) usize;
+extern fn holo_registry_plugin_absent(registry: ?*anyopaque, index: c_int, absent_index: usize) ?[*:0]const u8;
+extern fn holo_registry_plugin_absent_verified(registry: ?*anyopaque, index: c_int) c_int;
+extern fn holo_registry_plugin_effective_count(registry: ?*anyopaque, index: c_int) usize;
+extern fn holo_registry_plugin_effective(registry: ?*anyopaque, index: c_int, effective_index: usize) ?[*:0]const u8;
 extern fn holo_registry_probe(registry: ?*anyopaque, index: c_int, error_out: [*]u8, error_len: usize) c_int;
 extern fn holo_registry_plugin_observed_count(registry: ?*anyopaque, index: c_int) usize;
 extern fn holo_registry_plugin_observed(registry: ?*anyopaque, index: c_int, observed_index: usize) ?[*:0]const u8;
@@ -1080,6 +1087,8 @@ fn cmdHealth(args: []const [:0]const u8) bool {
         while (probe_index < plugin_count) : (probe_index += 1) {
             var error_buf: [1024]u8 = undefined;
             _ = holo_registry_probe(registry, probe_index, &error_buf, error_buf.len);
+            // Optional op; a plugin without it leaves absent unverified.
+            _ = holo_registry_absent(registry, probe_index, &error_buf, error_buf.len);
         }
     }
 
@@ -1159,34 +1168,39 @@ fn cmdHealth(args: []const [:0]const u8) bool {
             out.append(allocator, ']') catch return false;
         }
 
+        out.appendSlice(allocator, ",\"absent\":") catch return false;
+        const absent_verified = holo_registry_plugin_absent_verified(registry, index) != 0;
+        if (!absent_verified) {
+            // No absence information is not the same as "nothing is absent".
+            out.appendSlice(allocator, "\"unknown\"") catch return false;
+        } else {
+            out.append(allocator, '[') catch return false;
+            const absent_count = holo_registry_plugin_absent_count(registry, index);
+            var absent_index: usize = 0;
+            while (absent_index < absent_count) : (absent_index += 1) {
+                if (absent_index > 0) {
+                    out.append(allocator, ',') catch return false;
+                }
+                const absent_name = holo_registry_plugin_absent(registry, index, absent_index);
+                appendJsonString(&out, allocator, if (absent_name) |value| std.mem.span(value) else "");
+            }
+            out.append(allocator, ']') catch return false;
+        }
+
         out.appendSlice(allocator, ",\"effective\":") catch return false;
         if (!verified) {
             out.appendSlice(allocator, "\"unverified\"") catch return false;
         } else {
+            // Core owns the formula: (declared ∩ observed) − absent.
             out.append(allocator, '[') catch return false;
-            var first = true;
-            var declared_index: usize = 0;
-            const declared_count = holo_registry_plugin_capability_count(registry, index);
-            while (declared_index < declared_count) : (declared_index += 1) {
-                const declared = holo_registry_plugin_capability(registry, index, declared_index) orelse continue;
-                const declared_text = std.mem.span(declared);
-                var observed_index: usize = 0;
-                var matched = false;
-                const observed_count = holo_registry_plugin_observed_count(registry, index);
-                while (observed_index < observed_count) : (observed_index += 1) {
-                    const observed = holo_registry_plugin_observed(registry, index, observed_index) orelse continue;
-                    if (std.mem.eql(u8, declared_text, std.mem.span(observed))) {
-                        matched = true;
-                        break;
-                    }
+            const effective_count = holo_registry_plugin_effective_count(registry, index);
+            var effective_index: usize = 0;
+            while (effective_index < effective_count) : (effective_index += 1) {
+                if (effective_index > 0) {
+                    out.append(allocator, ',') catch return false;
                 }
-                if (matched) {
-                    if (!first) {
-                        out.append(allocator, ',') catch return false;
-                    }
-                    first = false;
-                    appendJsonString(&out, allocator, declared_text);
-                }
+                const effective_name = holo_registry_plugin_effective(registry, index, effective_index);
+                appendJsonString(&out, allocator, if (effective_name) |value| std.mem.span(value) else "");
             }
             out.append(allocator, ']') catch return false;
         }
