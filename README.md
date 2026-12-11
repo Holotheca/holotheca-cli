@@ -121,6 +121,10 @@ mangled by the shell. Write the request to a file and pass `@path` instead:
 holotheca query text.dll unit-demo @request.json
 ```
 
+`holotheca lock` reports whether a trust anchor was in effect:
+`{"loaded":2,"signed":true,"ids":[...]}`. `signed` is about the loader, not the files:
+it is `true` only when a public key was configured and every signature verified.
+
 `@file` reads up to 1 MiB; a missing file is reported as
 `cannot read request file <path>`.
 
@@ -136,7 +140,7 @@ query failed (3): capability "text_search.v1" is not effective
 never claims more than it probed:
 
 ```json
-{"healthy":true,"unit":{"id":"unit-demo","driver":"driver-paged","status":"bound"},
+{"trust":"unsigned","healthy":true,"unit":{"id":"unit-demo","driver":"driver-paged","status":"bound"},
  "plugins":[{"id":"driver-paged",
              "declared":["object_lookup.v1","text_search.v1"],
              "observed":["object_lookup.v1"],

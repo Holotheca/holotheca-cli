@@ -8,6 +8,7 @@ extern fn holo_registry_free(registry: ?*anyopaque) void;
 extern fn holo_registry_set_unit_root(registry: ?*anyopaque, root: [*:0]const u8) c_int;
 extern fn holo_registry_add(registry: ?*anyopaque, path: [*:0]const u8, error_out: [*]u8, error_len: usize) c_int;
 extern fn holo_registry_count(registry: ?*anyopaque) c_int;
+extern fn holo_registry_is_trusted(registry: ?*anyopaque) c_int;
 extern fn holo_registry_describe(registry: ?*anyopaque, index: c_int) ?[*:0]const u8;
 extern fn holo_registry_call(
     registry: ?*anyopaque,
@@ -1151,7 +1152,12 @@ fn cmdLock(args: []const [:0]const u8) bool {
 
     const count = holo_registry_count(registry);
     var header: [48]u8 = undefined;
-    const header_text = std.fmt.bufPrint(&header, "{{\"loaded\":{d},\"ids\":[", .{count}) catch return false;
+    const trusted = holo_registry_is_trusted(registry) != 0;
+    const header_text = std.fmt.bufPrint(
+        &header,
+        "{{\"loaded\":{d},\"signed\":{s},\"ids\":[",
+        .{ count, if (trusted) "true" else "false" },
+    ) catch return false;
     out.appendSlice(allocator, header_text) catch return false;
 
     var index: c_int = 0;
@@ -1211,6 +1217,7 @@ fn cmdHealth(args: []const [:0]const u8) bool {
     }
     const unit_ok = openUnit(registry, unit_root);
     const healthy = loaded_ok and unit_ok;
+    const trusted = holo_registry_is_trusted(registry) != 0;
 
     // Probe only makes sense once a unit is bound; failures leave the plugin
     // reported as unverified (never inferred from declared).
@@ -1229,7 +1236,10 @@ fn cmdHealth(args: []const [:0]const u8) bool {
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
 
-    out.appendSlice(allocator, if (healthy) "{\"healthy\":true" else "{\"healthy\":false") catch return false;
+    out.appendSlice(allocator, "{\"trust\":\"") catch return false;
+    out.appendSlice(allocator, if (trusted) "signed" else "unsigned") catch return false;
+    out.appendSlice(allocator, "\"") catch return false;
+    out.appendSlice(allocator, if (healthy) ",\"healthy\":true" else ",\"healthy\":false") catch return false;
 
     out.appendSlice(allocator, ",\"unit\":{") catch return false;
     if (unit_ok) {
