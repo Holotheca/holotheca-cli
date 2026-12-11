@@ -20,6 +20,16 @@ pub fn build(b: *std.Build) void {
     const core_root = b.path(core_dir);
     const components_root = b.path(components_dir);
 
+    // holo-ed25519 is Zig (ADR-0012 route B); the rest of the library is C.
+    const ed25519_obj = b.addObject(.{
+        .name = "holo_ed25519_cli",
+        .root_module = b.createModule(.{
+            .target = target,
+            .optimize = optimize,
+            .root_source_file = b.path(b.pathJoin(&.{ components_dir, "src/ed25519.zig" })),
+        }),
+    });
+
     const module = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
@@ -42,9 +52,11 @@ pub fn build(b: *std.Build) void {
     });
     module.addCSourceFiles(.{
         .root = components_root,
-        .files = &.{ "src/json.c", "src/sha256.c", "src/zip.c" },
+        .files = &.{ "src/json.c", "src/sha256.c", "src/zip.c", "src/sig.c" },
         .flags = &.{ "-fno-sanitize=all", "-std=c99" },
     });
+
+    module.addObject(ed25519_obj);
 
     const exe = b.addExecutable(.{
         .name = "holotheca",

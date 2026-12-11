@@ -100,6 +100,12 @@ extern fn holo_registry_plugin_observed(registry: ?*anyopaque, index: c_int, obs
 extern fn holo_validate_plugin_manifest_file(path: [*:0]const u8, error_out: [*]u8, error_len: usize) c_int;
 extern fn holo_validate_unit_manifest_file(path: [*:0]const u8, error_out: [*]u8, error_len: usize) c_int;
 extern fn holo_registry_load_lock(registry: ?*anyopaque, lock_path: [*:0]const u8, error_out: [*]u8, error_len: usize) c_int;
+extern fn holo_registry_set_public_key(registry: ?*anyopaque, key: [*]const u8) c_int;
+extern fn holo_sig_sign_file(secret_key: [*]const u8, file: [*:0]const u8) c_int;
+extern fn holo_sig_verify_file(public_key: [*]const u8, file: [*:0]const u8) c_int;
+
+var g_public_key: ?[32]u8 = null;
+var g_allow_unsigned = false;
 
 // Responses go to stdout (pipeable); diagnostics stay on stderr.
 var g_io: std.Io = undefined;
@@ -147,6 +153,9 @@ fn usage() void {
         \\  holotheca unpack <file.holo> <dest-dir>
         \\  holotheca plugins <plugin.dll>...
         \\  holotheca query <plugin.dll> <unit-root> <json-request|@file> [--require <capability>]
+        \\  holotheca sign <secret-key-hex> <file>
+        \\  holotheca verify-sig <public-key-hex> <file>
+        \\  global: --public-key <hex>  --allow-unsigned (lock loading)
         \\
     , .{});
 }
@@ -185,10 +194,60 @@ fn load(registry: ?*anyopaque, path: [:0]const u8) bool {
     return true;
 }
 
+fn parseKey(hex: []const u8) ?[32]u8 {
+    if (hex.len != 64) {
+        return null;
+    }
+    var out: [32]u8 = undefined;
+    _ = std.fmt.hexToBytes(&out, hex) catch return null;
+    return out;
+}
+fn cmdSign(items: [][:0]const u8) bool {
+    if (items.len < 4) {
+        std.debug.print("sign: usage: holotheca sign <secret-key-hex> <file>\n", .{});
+        return false;
+    }
+    var seed: [32]u8 = undefined;
+    const hex = items[2];
+    if (hex.len != 64) {
+        std.debug.print("sign: secret key must be 64 hex chars\n", .{});
+        return false;
+    }
+    _ = std.fmt.hexToBytes(&seed, hex) catch {
+        std.debug.print("sign: secret key is not hex\n", .{});
+        return false;
+    };
+    if (holo_sig_sign_file(@ptrCast(&seed), items[3].ptr) != 0) {
+        std.debug.print("sign: cannot sign {s}\n", .{items[3]});
+        return false;
+    }
+    return true;
+}
+
+fn cmdVerifySig(items: [][:0]const u8) bool {
+    if (items.len < 4) {
+        std.debug.print("verify-sig: usage: holotheca verify-sig <public-key-hex> <file>\n", .{});
+        return false;
+    }
+    const key = parseKey(items[2]) orelse {
+        std.debug.print("verify-sig: public key must be 64 hex chars\n", .{});
+        return false;
+    };
+    if (holo_sig_verify_file(@ptrCast(&key), items[3].ptr) != 0) {
+        std.debug.print("verify-sig: no valid signature for {s}\n", .{items[3]});
+        return false;
+    }
+    return true;
+}
 // Every command that takes plugin paths also accepts a plugins.lock file.
 fn loadSource(registry: ?*anyopaque, path: [:0]const u8) bool {
     if (std.mem.endsWith(u8, path, ".lock")) {
         var error_buf: [1024]u8 = undefined;
+        if (!g_allow_unsigned) {
+            if (g_public_key) |*key| {
+                _ = holo_registry_set_public_key(registry, @ptrCast(key));
+            }
+        }
         const rc = holo_registry_load_lock(registry, path.ptr, &error_buf, error_buf.len);
         if (rc != 0) {
             std.debug.print("load {s} failed ({d}): {s}\n", .{
@@ -1361,12 +1420,35 @@ pub fn main(init: std.process.Init) !void {
     while (iterator.next()) |arg| {
         try args.append(allocator, arg);
     }
-    const items = args.items;
+    // Global trust flags are stripped before command dispatch.
+    var filtered: std.ArrayList([:0]const u8) = .empty;
+    defer filtered.deinit(allocator);
+    var flag_index: usize = 0;
+    while (flag_index < args.items.len) : (flag_index += 1) {
+        const text = args.items[flag_index];
+        if (flag_index >= 2 and std.mem.eql(u8, text, "--allow-unsigned")) {
+            g_allow_unsigned = true;
+            continue;
+        }
+        if (flag_index >= 2 and std.mem.eql(u8, text, "--public-key")) {
+            if (flag_index + 1 >= args.items.len) {
+                std.debug.print("--public-key needs a 64-char hex value\n", .{});
+                std.process.exit(1);
+            }
+            flag_index += 1;
+            g_public_key = parseKey(args.items[flag_index]) orelse {
+                std.debug.print("--public-key must be 64 hex chars\n", .{});
+                std.process.exit(1);
+            };
+            continue;
+        }
+        try filtered.append(allocator, args.items[flag_index]);
+    }
+    const items = filtered.items;
     if (items.len < 2) {
         usage();
         return;
-    }
-    const command = std.mem.span(items[1].ptr);
+    }    const command = std.mem.span(items[1].ptr);
     if (std.mem.eql(u8, command, "help") or std.mem.eql(u8, command, "--help") or
         std.mem.eql(u8, command, "-h"))
     {
@@ -1405,6 +1487,10 @@ pub fn main(init: std.process.Init) !void {
         cmdPlugins(items)
     else if (std.mem.eql(u8, command, "query"))
         cmdQuery(items)
+    else if (std.mem.eql(u8, command, "sign"))
+        cmdSign(items)
+    else if (std.mem.eql(u8, command, "verify-sig"))
+        cmdVerifySig(items)
     else blk: {
         usage();
         break :blk false;
