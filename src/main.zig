@@ -129,6 +129,8 @@ extern fn holo_store_free(store: ?*anyopaque) void;
 extern fn holo_store_node_count(store: ?*anyopaque) usize;
 extern fn holo_store_edge_count(store: ?*anyopaque) usize;
 extern fn holo_store_node_id(store: ?*anyopaque, index: usize) ?[*:0]const u8;
+extern fn holo_store_find_id(store: ?*anyopaque, id: [*:0]const u8) c_long;
+extern fn holo_store_prop_string(store: ?*anyopaque, index: usize, key: [*:0]const u8) ?[*:0]const u8;
 extern fn holo_store_find_prop(store: ?*anyopaque, key: [*:0]const u8, value: [*:0]const u8, out: ?[*]usize, cap: usize) usize;
 extern fn holo_sig_verify_file(public_key: [*]const u8, file: [*:0]const u8) c_int;
 
@@ -190,6 +192,7 @@ fn usage() void {
         \\  holotheca table-stat <file.csv>
         \\  holotheca store-stat <store-dir>
         \\  holotheca store-find <store-dir> <key> <value>
+        \\  holotheca store-prop <store-dir> <id> <key>
         \\  holotheca verify-sig <public-key-hex> <file>
         \\  global: --public-key <hex> | --publishers <file>  --allow-unsigned (lock loading)
         \\
@@ -632,6 +635,47 @@ fn cmdStoreStat(items: [][:0]const u8) bool {
     return true;
 }
 
+fn cmdStoreProp(items: [][:0]const u8) bool {
+    if (items.len < 5) {
+        std.debug.print("store-prop: usage: holotheca store-prop <store-dir> <id> <key>\n", .{});
+        return false;
+    }
+    const allocator = std.heap.page_allocator;
+    const dir = allocSentinel(allocator, items[2]) orelse return false;
+    defer allocator.free(dir);
+    const id = allocSentinel(allocator, items[3]) orelse return false;
+    defer allocator.free(id);
+    const key = allocSentinel(allocator, items[4]) orelse return false;
+    defer allocator.free(key);
+    var error_buf: [1024]u8 = undefined;
+    const store = holo_store_open(dir.ptr, &error_buf, error_buf.len);
+    if (store == null) {
+        std.debug.print("store-prop: {s}\n", .{std.mem.sliceTo(&error_buf, 0)});
+        return false;
+    }
+    defer holo_store_free(store);
+    const index = holo_store_find_id(store, id.ptr);
+    if (index < 0) {
+        std.debug.print("store-prop: no node {s}\n", .{items[3]});
+        return false;
+    }
+    const value = holo_store_prop_string(store, @intCast(index), key.ptr);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(allocator);
+    out.appendSlice(allocator, "{\"id\":") catch return false;
+    appendEscaped(&out, allocator, items[3]) catch return false;
+    out.appendSlice(allocator, ",\"key\":") catch return false;
+    appendEscaped(&out, allocator, items[4]) catch return false;
+    out.appendSlice(allocator, ",\"value\":") catch return false;
+    if (value) |text| {
+        appendEscaped(&out, allocator, std.mem.span(text)) catch return false;
+    } else {
+        out.appendSlice(allocator, "null") catch return false;
+    }
+    out.appendSlice(allocator, "}\n") catch return false;
+    emitRaw(out.items);
+    return true;
+}
 fn cmdStoreFind(items: [][:0]const u8) bool {
     if (items.len < 5) {
         std.debug.print("store-find: usage: holotheca store-find <store-dir> <key> <value>\n", .{});
@@ -2174,6 +2218,8 @@ pub fn main(init: std.process.Init) !void {
         cmdHolosetPack(items)
     else if (std.mem.eql(u8, command, "store-stat"))
         cmdStoreStat(items)
+    else if (std.mem.eql(u8, command, "store-prop"))
+        cmdStoreProp(items)
     else if (std.mem.eql(u8, command, "store-find"))
         cmdStoreFind(items)
     else if (std.mem.eql(u8, command, "table-stat"))
