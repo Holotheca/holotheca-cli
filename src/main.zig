@@ -1353,6 +1353,12 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
     const command = std.mem.span(items[1].ptr);
+    if (std.mem.eql(u8, command, "help") or std.mem.eql(u8, command, "--help") or
+        std.mem.eql(u8, command, "-h"))
+    {
+        usage();
+        return;
+    }
     const ok = if (std.mem.eql(u8, command, "demo"))
         cmdDemo(items)
     else if (std.mem.eql(u8, command, "unit"))
