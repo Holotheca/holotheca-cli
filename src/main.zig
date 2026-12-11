@@ -36,6 +36,9 @@ extern fn holo_registry_plugin_kind(registry: ?*anyopaque, index: c_int) ?[*:0]c
 extern fn holo_registry_plugin_capability_count(registry: ?*anyopaque, index: c_int) usize;
 extern fn holo_registry_plugin_capability(registry: ?*anyopaque, index: c_int, capability_index: usize) ?[*:0]const u8;
 extern fn holo_registry_plugin_observed_verified(registry: ?*anyopaque, index: c_int) c_int;
+extern fn holo_registry_probe(registry: ?*anyopaque, index: c_int, error_out: [*]u8, error_len: usize) c_int;
+extern fn holo_registry_plugin_observed_count(registry: ?*anyopaque, index: c_int) usize;
+extern fn holo_registry_plugin_observed(registry: ?*anyopaque, index: c_int, observed_index: usize) ?[*:0]const u8;
 extern fn holo_validate_plugin_manifest_file(path: [*:0]const u8, error_out: [*]u8, error_len: usize) c_int;
 extern fn holo_validate_unit_manifest_file(path: [*:0]const u8, error_out: [*]u8, error_len: usize) c_int;
 extern fn holo_registry_load_lock(registry: ?*anyopaque, lock_path: [*:0]const u8, error_out: [*]u8, error_len: usize) c_int;
@@ -73,6 +76,7 @@ fn usage() void {
         \\  holotheca demo <unit-root> <plugin.dll>...|<plugins.lock>
         \\  holotheca unit <unit-root> <plugin.dll>...|<plugins.lock>
         \\  holotheca health <unit-root> <plugin.dll>...|<plugins.lock>
+        \\  holotheca probe <unit-root> <plugin.dll>...|<plugins.lock>
         \\  holotheca validate <plugin|unit> <manifest.json>
         \\  holotheca lock <plugins.lock>
         \\  holotheca inspect <plugin.dll>
@@ -422,6 +426,67 @@ fn cmdInspect(args: []const [:0]const u8) bool {
     return true;
 }
 
+fn cmdProbe(args: []const [:0]const u8) bool {
+    if (args.len < 4) {
+        usage();
+        return false;
+    }
+    const registry = holo_registry_new() orelse return false;
+    defer holo_registry_free(registry);
+    _ = holo_registry_set_unit_root(registry, args[2].ptr);
+    var source_index: usize = 3;
+    while (source_index < args.len) : (source_index += 1) {
+        if (!loadSource(registry, args[source_index])) return false;
+    }
+    if (!openUnit(registry, args[2])) return false;
+
+    const allocator = std.heap.page_allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(allocator);
+    out.appendSlice(allocator, "{\"unit\":") catch return false;
+    const unit_id = holo_registry_unit_id(registry);
+    appendJsonString(&out, allocator, if (unit_id) |value| std.mem.span(value) else "");
+    out.appendSlice(allocator, ",\"plugins\":[") catch return false;
+
+    var all_ok = true;
+    const count = holo_registry_count(registry);
+    var index: c_int = 0;
+    while (index < count) : (index += 1) {
+        if (index > 0) {
+            out.append(allocator, ',') catch return false;
+        }
+        out.appendSlice(allocator, "{\"id\":") catch return false;
+        const id = holo_registry_plugin_id(registry, index);
+        appendJsonString(&out, allocator, if (id) |value| std.mem.span(value) else "");
+
+        var error_buf: [1024]u8 = undefined;
+        const rc = holo_registry_probe(registry, index, &error_buf, error_buf.len);
+        out.appendSlice(allocator, ",\"observed\":") catch return false;
+        if (rc == 0) {
+            out.append(allocator, '[') catch return false;
+            const observed = holo_registry_plugin_observed_count(registry, index);
+            var k: usize = 0;
+            while (k < observed) : (k += 1) {
+                if (k > 0) {
+                    out.append(allocator, ',') catch return false;
+                }
+                const name = holo_registry_plugin_observed(registry, index, k);
+                appendJsonString(&out, allocator, if (name) |value| std.mem.span(value) else "");
+            }
+            out.append(allocator, ']') catch return false;
+        } else {
+            // No probe, no observation: say so instead of echoing declared.
+            all_ok = false;
+            out.appendSlice(allocator, "\"unverified\",\"error\":") catch return false;
+            appendJsonString(&out, allocator, std.mem.sliceTo(&error_buf, 0));
+        }
+        out.appendSlice(allocator, "}") catch return false;
+    }
+    out.appendSlice(allocator, "]}") catch return false;
+    emitResponse(out.items);
+    return all_ok;
+}
+
 fn cmdLock(args: []const [:0]const u8) bool {
     if (args.len < 3) {
         usage();
@@ -504,6 +569,17 @@ fn cmdHealth(args: []const [:0]const u8) bool {
     const unit_ok = openUnit(registry, unit_root);
     const healthy = loaded_ok and unit_ok;
 
+    // Probe only makes sense once a unit is bound; failures leave the plugin
+    // reported as unverified (never inferred from declared).
+    if (unit_ok) {
+        const plugin_count = holo_registry_count(registry);
+        var probe_index: c_int = 0;
+        while (probe_index < plugin_count) : (probe_index += 1) {
+            var error_buf: [1024]u8 = undefined;
+            _ = holo_registry_probe(registry, probe_index, &error_buf, error_buf.len);
+        }
+    }
+
     const allocator = std.heap.page_allocator;
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
@@ -560,13 +636,56 @@ fn cmdHealth(args: []const [:0]const u8) bool {
         }
         out.appendSlice(allocator, "]") catch return false;
 
-        // ADR-0010: without a driver-side probe, nothing is observed. Report
-        // "unverified" instead of pretending declared == observed.
+        // ADR-0010: observed comes only from a successful probe. Without one,
+        // report "unverified" rather than repeating declared.
         const verified = holo_registry_plugin_observed_verified(registry, index) != 0;
-        if (verified) {
-            out.appendSlice(allocator, ",\"observed\":\"verified\",\"effective\":\"pending\"") catch return false;
+        out.appendSlice(allocator, ",\"observed\":") catch return false;
+        if (!verified) {
+            out.appendSlice(allocator, "\"unverified\"") catch return false;
         } else {
-            out.appendSlice(allocator, ",\"observed\":\"unverified\",\"effective\":\"unverified\"") catch return false;
+            out.append(allocator, '[') catch return false;
+            const observed_count = holo_registry_plugin_observed_count(registry, index);
+            var k: usize = 0;
+            while (k < observed_count) : (k += 1) {
+                if (k > 0) {
+                    out.append(allocator, ',') catch return false;
+                }
+                const name = holo_registry_plugin_observed(registry, index, k);
+                appendJsonString(&out, allocator, if (name) |value| std.mem.span(value) else "");
+            }
+            out.append(allocator, ']') catch return false;
+        }
+
+        out.appendSlice(allocator, ",\"effective\":") catch return false;
+        if (!verified) {
+            out.appendSlice(allocator, "\"unverified\"") catch return false;
+        } else {
+            out.append(allocator, '[') catch return false;
+            var first = true;
+            var declared_index: usize = 0;
+            const declared_count = holo_registry_plugin_capability_count(registry, index);
+            while (declared_index < declared_count) : (declared_index += 1) {
+                const declared = holo_registry_plugin_capability(registry, index, declared_index) orelse continue;
+                const declared_text = std.mem.span(declared);
+                var observed_index: usize = 0;
+                var matched = false;
+                const observed_count = holo_registry_plugin_observed_count(registry, index);
+                while (observed_index < observed_count) : (observed_index += 1) {
+                    const observed = holo_registry_plugin_observed(registry, index, observed_index) orelse continue;
+                    if (std.mem.eql(u8, declared_text, std.mem.span(observed))) {
+                        matched = true;
+                        break;
+                    }
+                }
+                if (matched) {
+                    if (!first) {
+                        out.append(allocator, ',') catch return false;
+                    }
+                    first = false;
+                    appendJsonString(&out, allocator, declared_text);
+                }
+            }
+            out.append(allocator, ']') catch return false;
         }
         out.appendSlice(allocator, "}") catch return false;
     }
@@ -737,6 +856,8 @@ pub fn main(init: std.process.Init) !void {
         cmdUnit(items)
     else if (std.mem.eql(u8, command, "health"))
         cmdHealth(items)
+    else if (std.mem.eql(u8, command, "probe"))
+        cmdProbe(items)
     else if (std.mem.eql(u8, command, "validate"))
         cmdValidate(items)
     else if (std.mem.eql(u8, command, "lock"))
