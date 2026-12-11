@@ -43,6 +43,7 @@ extern fn holo_registry_open_unit(registry: ?*anyopaque, unit_root: [*:0]const u
 extern fn holo_registry_unit_id(registry: ?*anyopaque) ?[*:0]const u8;
 extern fn holo_registry_unit_driver(registry: ?*anyopaque) ?[*:0]const u8;
 extern fn holo_registry_unit_generation(registry: ?*anyopaque) ?[*:0]const u8;
+extern fn holo_registry_unit_manifest(registry: ?*anyopaque) ?[*:0]const u8;
 extern fn holo_unit_switch(unit_root: [*:0]const u8, generation: [*:0]const u8, error_out: [*]u8, error_len: usize) c_int;
 extern fn holo_unit_verify(unit_root: [*:0]const u8, out_checked: *usize, error_out: [*]u8, error_len: usize) c_int;
 extern fn holo_unit_pack(unit_root: [*:0]const u8, out_path: [*:0]const u8, error_out: [*]u8, error_len: usize) c_int;
@@ -96,6 +97,7 @@ fn usage() void {
         \\  holotheca health <unit-root> <plugin.dll>...|<plugins.lock>
         \\  holotheca probe <unit-root> <plugin.dll>...|<plugins.lock>
         \\  holotheca select <unit-root> <plugin.dll>...|<plugins.lock> --cap <capability>
+        \\  holotheca assert <unit-root> <plugin.dll>...|<plugins.lock>   (experimental, ADR-0013)
         \\  holotheca validate <plugin|unit> <manifest.json>
         \\  holotheca lock <plugins.lock>
         \\  holotheca inspect <plugin.dll>
@@ -605,6 +607,324 @@ fn cmdSelect(args: []const [:0]const u8) bool {
     return true;
 }
 
+const Verdict = struct {
+    ok: bool = false,
+    detail: [256]u8 = undefined,
+    detail_len: usize = 0,
+};
+
+fn setDetail(verdict: *Verdict, comptime format: []const u8, values: anytype) void {
+    const text = std.fmt.bufPrint(&verdict.detail, format, values) catch {
+        verdict.detail_len = 0;
+        return;
+    };
+    verdict.detail_len = text.len;
+}
+
+fn callCapture(
+    registry: ?*anyopaque,
+    op: [:0]const u8,
+    args: []const u8,
+    out: *?[*]u8,
+    out_len: *usize,
+    error_buf: *[1024]u8,
+) c_int {
+    return holo_registry_call_checked(
+        registry,
+        0,
+        op.ptr,
+        null,
+        if (args.len == 0) null else args.ptr,
+        args.len,
+        out,
+        out_len,
+        error_buf,
+        error_buf.len,
+    );
+}
+
+fn appendLe32(list: *std.ArrayList(u8), allocator: std.mem.Allocator, value: u32) !void {
+    var buffer: [4]u8 = undefined;
+    std.mem.writeInt(u32, &buffer, value, .little);
+    try list.appendSlice(allocator, &buffer);
+}
+
+fn evalAssertion(
+    allocator: std.mem.Allocator,
+    registry: ?*anyopaque,
+    query: std.json.Value,
+    expect: std.json.Value,
+) Verdict {
+    var verdict: Verdict = .{};
+    if (query != .object or expect != .object) {
+        setDetail(&verdict, "assertion needs object query and expect", .{});
+        return verdict;
+    }
+    const op_value = query.object.get("op") orelse {
+        setDetail(&verdict, "query has no op", .{});
+        return verdict;
+    };
+    if (op_value != .string) {
+        setDetail(&verdict, "query op is not a string", .{});
+        return verdict;
+    }
+    const op = op_value.string;
+
+    var args: std.ArrayList(u8) = .empty;
+    defer args.deinit(allocator);
+    if (std.mem.eql(u8, op, "get_page")) {
+        const page = query.object.get("page") orelse {
+            setDetail(&verdict, "get_page needs page", .{});
+            return verdict;
+        };
+        if (page != .integer or page.integer < 0) {
+            setDetail(&verdict, "page is not a non-negative integer", .{});
+            return verdict;
+        }
+        appendLe32(&args, allocator, @intCast(page.integer)) catch return verdict;
+    } else if (std.mem.eql(u8, op, "filter")) {
+        const needle = query.object.get("needle") orelse {
+            setDetail(&verdict, "filter needs needle", .{});
+            return verdict;
+        };
+        const text = query.object.get("text") orelse {
+            setDetail(&verdict, "filter needs text", .{});
+            return verdict;
+        };
+        if (needle != .string or text != .string) {
+            setDetail(&verdict, "needle and text must be strings", .{});
+            return verdict;
+        }
+        appendLe32(&args, allocator, @intCast(needle.string.len)) catch return verdict;
+        args.appendSlice(allocator, needle.string) catch return verdict;
+        appendLe32(&args, allocator, @intCast(text.string.len)) catch return verdict;
+        args.appendSlice(allocator, text.string) catch return verdict;
+    } else if (std.mem.eql(u8, op, "read")) {
+        const path = query.object.get("path") orelse {
+            setDetail(&verdict, "read needs path", .{});
+            return verdict;
+        };
+        if (path != .string) {
+            setDetail(&verdict, "path must be a string", .{});
+            return verdict;
+        }
+        args.appendSlice(allocator, path.string) catch return verdict;
+    } else {
+        setDetail(&verdict, "unsupported assertion op \"{s}\"", .{op});
+        return verdict;
+    }
+
+    const op_z = allocator.allocSentinel(u8, op.len, 0) catch return verdict;
+    defer allocator.free(op_z);
+    @memcpy(op_z[0..op.len], op);
+
+    var response: ?[*]u8 = null;
+    var response_len: usize = 0;
+    var error_buf: [1024]u8 = undefined;
+    error_buf[0] = 0;
+    const rc = callCapture(registry, op_z, args.items, &response, &response_len, &error_buf);
+    defer if (response != null) holo_registry_free_response(response);
+    const data: []const u8 = if (response) |ptr| ptr[0..response_len] else "";
+
+    // expect.error: the query must fail (optionally with a message substring).
+    if (expect.object.get("error")) |error_expect| {
+        if (rc == 0) {
+            setDetail(&verdict, "expected an error, the query succeeded", .{});
+            return verdict;
+        }
+        if (error_expect == .string) {
+            const message = std.mem.sliceTo(&error_buf, 0);
+            if (std.mem.indexOf(u8, message, error_expect.string) == null) {
+                setDetail(&verdict, "error does not contain \"{s}\"", .{error_expect.string});
+                return verdict;
+            }
+        }
+        verdict.ok = true;
+        setDetail(&verdict, "failed as expected", .{});
+        return verdict;
+    }
+
+    if (rc != 0) {
+        setDetail(&verdict, "query failed: {s}", .{std.mem.sliceTo(&error_buf, 0)});
+        return verdict;
+    }
+
+    if (expect.object.get("count")) |count_value| {
+        if (count_value != .integer or data.len != 4) {
+            setDetail(&verdict, "count expectation needs a 4-byte result", .{});
+            return verdict;
+        }
+        const actual = std.mem.readInt(u32, data[0..4], .little);
+        if (actual != @as(u32, @intCast(count_value.integer))) {
+            setDetail(&verdict, "expected count {d}, got {d}", .{
+                count_value.integer,
+                actual,
+            });
+            return verdict;
+        }
+        verdict.ok = true;
+        setDetail(&verdict, "count is {d}", .{actual});
+        return verdict;
+    }
+    if (expect.object.get("count_at_least") orelse expect.object.get("count_at_most")) |bound_value| {
+        if (bound_value != .integer or data.len != 4) {
+            setDetail(&verdict, "count bound needs a 4-byte result", .{});
+            return verdict;
+        }
+        const actual = std.mem.readInt(u32, data[0..4], .little);
+        const bound: u32 = @intCast(bound_value.integer);
+        const is_least = expect.object.get("count_at_least") != null;
+        if (is_least and actual < bound) {
+            setDetail(&verdict, "expected count at least {d}, got {d}", .{ bound, actual });
+            return verdict;
+        }
+        if (!is_least and actual > bound) {
+            setDetail(&verdict, "expected count at most {d}, got {d}", .{ bound, actual });
+            return verdict;
+        }
+        verdict.ok = true;
+        setDetail(&verdict, "count is {d}", .{actual});
+        return verdict;
+    }
+    if (expect.object.get("text_equals")) |text_value| {
+        if (text_value != .string) {
+            setDetail(&verdict, "text_equals must be a string", .{});
+            return verdict;
+        }
+        if (!std.mem.eql(u8, data, text_value.string)) {
+            setDetail(&verdict, "text differs", .{});
+            return verdict;
+        }
+        verdict.ok = true;
+        setDetail(&verdict, "text equals", .{});
+        return verdict;
+    }
+    if (expect.object.get("text_prefix")) |text_value| {
+        if (text_value != .string) {
+            setDetail(&verdict, "text_prefix must be a string", .{});
+            return verdict;
+        }
+        if (!std.mem.startsWith(u8, data, text_value.string)) {
+            setDetail(&verdict, "text does not start with \"{s}\"", .{text_value.string});
+            return verdict;
+        }
+        verdict.ok = true;
+        setDetail(&verdict, "text starts with the prefix", .{});
+        return verdict;
+    }
+    if (expect.object.get("text_contains")) |text_value| {
+        if (text_value != .string) {
+            setDetail(&verdict, "text_contains must be a string", .{});
+            return verdict;
+        }
+        if (std.mem.indexOf(u8, data, text_value.string) == null) {
+            setDetail(&verdict, "text does not contain \"{s}\"", .{text_value.string});
+            return verdict;
+        }
+        verdict.ok = true;
+        setDetail(&verdict, "text contains the substring", .{});
+        return verdict;
+    }
+    setDetail(&verdict, "expect has no known operator", .{});
+    return verdict;
+}
+
+fn cmdAssert(args: []const [:0]const u8) bool {
+    if (args.len < 4) {
+        usage();
+        return false;
+    }
+    const registry = holo_registry_new() orelse return false;
+    defer holo_registry_free(registry);
+    _ = holo_registry_set_unit_root(registry, args[2].ptr);
+    var source_index: usize = 3;
+    while (source_index < args.len) : (source_index += 1) {
+        if (!loadSource(registry, args[source_index])) return false;
+    }
+    if (!openUnit(registry, args[2])) return false;
+
+    const manifest = holo_registry_unit_manifest(registry) orelse {
+        std.debug.print("assert: unit manifest is not available\n", .{});
+        return false;
+    };
+    const allocator = std.heap.page_allocator;
+    var manifest_text: []const u8 = std.mem.span(manifest);
+    // std.json does not skip a BOM; the C parser does, so strip it here too.
+    if (manifest_text.len >= 3 and manifest_text[0] == 0xEF and
+        manifest_text[1] == 0xBB and manifest_text[2] == 0xBF)
+    {
+        manifest_text = manifest_text[3..];
+    }
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, manifest_text, .{}) catch {
+        std.debug.print("assert: unit manifest is not valid JSON\n", .{});
+        return false;
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) {
+        std.debug.print("assert: unit manifest is not an object\n", .{});
+        return false;
+    }
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(allocator);
+    out.appendSlice(allocator, "{\"unit\":") catch return false;
+    const unit_id = holo_registry_unit_id(registry);
+    appendJsonString(&out, allocator, if (unit_id) |value| std.mem.span(value) else "");
+    out.appendSlice(allocator, ",\"assertions\":[") catch return false;
+
+    var declared: usize = 0;
+    var failures: usize = 0;
+    const assertions = parsed.value.object.get("assertions");
+    if (assertions) |value| {
+        if (value != .array) {
+            std.debug.print("assert: assertions is not an array\n", .{});
+            return false;
+        }
+        for (value.array.items, 0..) |item, index| {
+            declared += 1;
+            if (index > 0) {
+                out.append(allocator, ',') catch return false;
+            }
+            var verdict: Verdict = .{};
+            if (item != .object) {
+                setDetail(&verdict, "assertion is not an object", .{});
+            } else {
+                const query = item.object.get("query");
+                const expect = item.object.get("expect");
+                if (query == null or expect == null) {
+                    setDetail(&verdict, "assertion needs query and expect", .{});
+                } else {
+                    verdict = evalAssertion(allocator, registry, query.?, expect.?);
+                }
+            }
+            if (!verdict.ok) {
+                failures += 1;
+            }
+            out.appendSlice(allocator, "{\"index\":") catch return false;
+            var number: [32]u8 = undefined;
+            const index_text = std.fmt.bufPrint(&number, "{d}", .{index}) catch return false;
+            out.appendSlice(allocator, index_text) catch return false;
+            out.appendSlice(allocator, ",\"ok\":") catch return false;
+            out.appendSlice(allocator, if (verdict.ok) "true" else "false") catch return false;
+            out.appendSlice(allocator, ",\"detail\":") catch return false;
+            appendJsonString(&out, allocator, verdict.detail[0..verdict.detail_len]);
+            out.append(allocator, '}') catch return false;
+        }
+    }
+    out.appendSlice(allocator, "],\"declared\":") catch return false;
+    var count_buf: [64]u8 = undefined;
+    const declared_text = std.fmt.bufPrint(&count_buf, "{d},\"failed\":{d},\"ok\":", .{ declared, failures }) catch return false;
+    out.appendSlice(allocator, declared_text) catch return false;
+    out.appendSlice(allocator, if (failures == 0) "true" else "false") catch return false;
+    // Empty assertions are not a pass: say it explicitly rather than implying L4.
+    if (declared == 0) {
+        out.appendSlice(allocator, ",\"note\":\"no assertions declared; L4 is not claimed\"") catch return false;
+    }
+    out.append(allocator, '}') catch return false;
+    emitResponse(out.items);
+    return failures == 0;
+}
+
 fn cmdLock(args: []const [:0]const u8) bool {
     if (args.len < 3) {
         usage();
@@ -978,6 +1298,8 @@ pub fn main(init: std.process.Init) !void {
         cmdProbe(items)
     else if (std.mem.eql(u8, command, "select"))
         cmdSelect(items)
+    else if (std.mem.eql(u8, command, "assert"))
+        cmdAssert(items)
     else if (std.mem.eql(u8, command, "validate"))
         cmdValidate(items)
     else if (std.mem.eql(u8, command, "lock"))
