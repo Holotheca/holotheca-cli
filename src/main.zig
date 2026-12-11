@@ -20,6 +20,18 @@ extern fn holo_registry_call(
     error_out: [*]u8,
     error_len: usize,
 ) c_int;
+extern fn holo_registry_call_checked(
+    registry: ?*anyopaque,
+    index: c_int,
+    op: [*:0]const u8,
+    required_capability: ?[*:0]const u8,
+    args: ?[*]const u8,
+    args_len: usize,
+    out: *?[*]u8,
+    out_len: *usize,
+    error_out: [*]u8,
+    error_len: usize,
+) c_int;
 extern fn holo_registry_free_response(response: ?[*]u8) void;
 extern fn holo_registry_open_unit(registry: ?*anyopaque, unit_root: [*:0]const u8, error_out: [*]u8, error_len: usize) c_int;
 extern fn holo_registry_unit_id(registry: ?*anyopaque) ?[*:0]const u8;
@@ -86,7 +98,7 @@ fn usage() void {
         \\  holotheca pack <unit-root> <out.holo> [--zip64]
         \\  holotheca unpack <file.holo> <dest-dir>
         \\  holotheca plugins <plugin.dll>...
-        \\  holotheca query <plugin.dll> <unit-root> <json-request>
+        \\  holotheca query <plugin.dll> <unit-root> <json-request> [--require <capability>]
         \\
     , .{});
 }
@@ -151,11 +163,24 @@ fn callOp(
     out: *?[*]u8,
     out_len: *usize,
 ) bool {
+    return callOpChecked(registry, index, op, args, null, out, out_len);
+}
+
+fn callOpChecked(
+    registry: ?*anyopaque,
+    index: c_int,
+    op: [:0]const u8,
+    args: []const u8,
+    required_capability: ?[:0]const u8,
+    out: *?[*]u8,
+    out_len: *usize,
+) bool {
     var error_buf: [1024]u8 = undefined;
-    const rc = holo_registry_call(
+    const rc = holo_registry_call_checked(
         registry,
         index,
         op.ptr,
+        if (required_capability) |value| value.ptr else null,
         if (args.len == 0) null else args.ptr,
         args.len,
         out,
@@ -315,6 +340,33 @@ fn cmdQuery(args: []const [:0]const u8) bool {
     _ = holo_registry_set_unit_root(registry, args[3].ptr);
     if (!load(registry, args[2])) return false;
 
+    var required: ?[:0]const u8 = null;
+    var option_index: usize = 5;
+    while (option_index < args.len) : (option_index += 1) {
+        if (std.mem.eql(u8, args[option_index], "--require")) {
+            if (option_index + 1 >= args.len) {
+                std.debug.print("query: --require needs a capability name\n", .{});
+                return false;
+            }
+            required = args[option_index + 1];
+            option_index += 1;
+        } else {
+            std.debug.print("query: unknown option {s}\n", .{args[option_index]});
+            return false;
+        }
+    }
+    // Gating needs observed capabilities; probe first so that --require has
+    // something real to compare against.
+    if (required != null) {
+        var probe_error: [1024]u8 = undefined;
+        if (holo_registry_probe(registry, 0, &probe_error, probe_error.len) != 0) {
+            std.debug.print("query: probe failed: {s}\n", .{
+                std.mem.sliceTo(&probe_error, 0),
+            });
+            return false;
+        }
+    }
+
     const allocator = std.heap.page_allocator;
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, args[4], .{}) catch {
         std.debug.print("query: request is not valid JSON\n", .{});
@@ -350,7 +402,7 @@ fn cmdQuery(args: []const [:0]const u8) bool {
         const page: u32 = @intCast(page_value.integer);
         var buffer: [4]u8 = undefined;
         putU32(&buffer, page);
-        if (!callOp(registry, 0, "get_page", &buffer, &out, &out_len)) return false;
+        if (!callOpChecked(registry, 0, "get_page", &buffer, required, &out, &out_len)) return false;
         if (out) |value| {
             emitPage(page, value[0..out_len]);
             holo_registry_free_response(value);
@@ -382,7 +434,7 @@ fn cmdQuery(args: []const [:0]const u8) bool {
         putU32(&length_bytes, @intCast(text.len));
         list.appendSlice(allocator, &length_bytes) catch return false;
         list.appendSlice(allocator, text) catch return false;
-        if (!callOp(registry, 0, "filter", list.items, &out, &out_len)) return false;
+        if (!callOpChecked(registry, 0, "filter", list.items, required, &out, &out_len)) return false;
         if (out) |value| {
             if (out_len >= 4) {
                 emitCount(readU32(value[0..4]));
@@ -401,7 +453,7 @@ fn cmdQuery(args: []const [:0]const u8) bool {
             std.debug.print("query: path must be a string\n", .{});
             return false;
         }
-        if (!callOp(registry, 0, "read", path_value.string, &out, &out_len)) return false;
+        if (!callOpChecked(registry, 0, "read", path_value.string, required, &out, &out_len)) return false;
         if (out) |value| {
             emitTextOp("read", value[0..out_len]);
             holo_registry_free_response(value);
