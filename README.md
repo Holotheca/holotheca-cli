@@ -159,6 +159,27 @@ An empty or missing `assertions` array prints
 `"note":"no assertions declared; L4 is not claimed"` — it does **not** mean L4
 passed. `level` still stops at L3.
 
+## Common errors
+
+Messages are printed verbatim by the current build; each one names the thing that
+failed rather than a generic code.
+
+| Message | Meaning | Next step |
+|---|---|---|
+| `no-such.dll: ... (error 126)` (OS text) | the loader could not open the file | check the path; DLLs must match the host bitness |
+| `unit X requires driver Y, which is not loaded` | the unit's driver is not among the loaded plugins | pass the driver DLL / lock that contains it |
+| `payload "..." is missing or unreadable` | payload path is absent, a directory, or locked | fix the manifest path or restore the file |
+| `unit is not generational: no CURRENT file` | `switch` on a flat unit | only generational units can switch |
+| `destination already exists; unpack into a new directory` | `unpack` refuses to merge into an existing dir | pick a fresh path |
+| `checksum mismatch for <file>` | declared sha256 does not match the file | rebuild the unit or fix `checksums` |
+| `plugins.lock[N]: sha256 must be 64 lowercase hex chars` | malformed lock entry | regenerate with `write-lock` |
+| `op is not declared by the plugin` | the op is not in the plugin's `query_ops` | add the op to the manifest, or call the right plugin |
+| `capability "X" is not effective` | declared but not observed on this unit | run `probe`; check the plugin can serve it here |
+| `capability "X" is not observed yet` | no successful probe | call `probe` (or `health`) first |
+| `no plugin can serve capability "X"` | `select` found nothing effective | add a plugin that really serves it |
+| `query: request is not valid JSON` | CLI argument mangled by the shell | quote the JSON; see the PowerShell note above |
+| `expected count 2, got 3` (assert detail) | a unit assertion failed | inspect the unit's data or the assertion |
+
 ## Output and exit codes
 
 - JSON results go to **stdout**; diagnostics (`unit ... bound`, `loaded N plugins`)
