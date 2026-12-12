@@ -42,6 +42,8 @@ extern fn holo_registry_select(
 extern fn holo_registry_free_response(response: ?[*]u8) void;
 
 extern fn holo_fopen(path: [*:0]const u8, mode: [*:0]const u8) ?*anyopaque;
+extern fn remove(path: [*:0]const u8) c_int;
+extern fn holo_file_replace(from: [*:0]const u8, to: [*:0]const u8, error_out: [*]u8, error_len: usize) c_int;
 extern fn fseek(stream: ?*anyopaque, offset: c_long, whence: c_int) c_int;
 extern fn ftell(stream: ?*anyopaque) c_long;
 extern fn fread(ptr: [*]u8, size: usize, count: usize, stream: ?*anyopaque) usize;
@@ -547,14 +549,29 @@ fn cmdHolosetPack(items: [][:0]const u8) bool {
 
     const out_sentinel = allocSentinel(allocator, items[4]) orelse return false;
     defer allocator.free(out_sentinel);
-    const file = holo_fopen(out_sentinel.ptr, "wb") orelse {
-        std.debug.print("holoset-pack: cannot write {s}\n", .{items[4]});
+    // Write the manifest through a temp file + atomic replace: a crash or a
+    // short write must never leave a half-written manifest next to real blocks
+    // (G7). The blocks are written first and are only referenced by a manifest
+    // that appears atomically.
+    const tmp_text = std.fmt.allocPrint(allocator, "{s}.tmp", .{items[4]}) catch return false;
+    defer allocator.free(tmp_text);
+    const tmp_sentinel = allocSentinel(allocator, tmp_text) orelse return false;
+    defer allocator.free(tmp_sentinel);
+    const file = holo_fopen(tmp_sentinel.ptr, "wb") orelse {
+        std.debug.print("holoset-pack: cannot write {s}\n", .{tmp_text});
         return false;
     };
     const written = fwrite(manifest.items.ptr, 1, manifest.items.len, file);
     const closed = fclose(file);
     if (written != manifest.items.len or closed != 0) {
         std.debug.print("holoset-pack: short write\n", .{});
+        _ = remove(tmp_sentinel.ptr);
+        return false;
+    }
+    var replace_error: [1024]u8 = undefined;
+    if (holo_file_replace(tmp_sentinel.ptr, out_sentinel.ptr, &replace_error, replace_error.len) != 0) {
+        std.debug.print("holoset-pack: cannot replace {s}: {s}\n", .{ items[4], std.mem.sliceTo(&replace_error, 0) });
+        _ = remove(tmp_sentinel.ptr);
         return false;
     }
     var out_buf: [256]u8 = undefined;
@@ -999,6 +1016,25 @@ fn cmdHolosetVerify(items: [][:0]const u8) bool {
     defer parsed.deinit();
     if (parsed.value != .object) {
         std.debug.print("holoset-verify: manifest is not an object\n", .{});
+        return false;
+    }
+    // A manifest we cannot interpret must be rejected, not silently walked: a
+    // future v2 (codec/blobs) has to be recognised as "not mine" here rather
+    // than pass because the checker only looked at `chunks` (G7).
+    const version_value = parsed.value.object.get("version") orelse {
+        std.debug.print("holoset-verify: manifest has no version\n", .{});
+        return false;
+    };
+    if (version_value != .integer or version_value.integer != 1) {
+        std.debug.print("holoset-verify: unsupported manifest version (want 1)\n", .{});
+        return false;
+    }
+    const kind_value = parsed.value.object.get("kind") orelse {
+        std.debug.print("holoset-verify: manifest has no kind\n", .{});
+        return false;
+    };
+    if (kind_value != .string or !std.mem.eql(u8, kind_value.string, "holoset")) {
+        std.debug.print("holoset-verify: manifest kind is not holoset\n", .{});
         return false;
     }
     const chunks_value = parsed.value.object.get("chunks") orelse {
@@ -2198,7 +2234,7 @@ fn cmdHealth(args: []const [:0]const u8) bool {
         if (!verified) {
             out.appendSlice(allocator, "\"unverified\"") catch return false;
         } else {
-            // Core owns the formula: (declared ∩ observed) − absent.
+            // Core owns the formula: (declared 鈭?observed) 鈭?absent.
             out.append(allocator, '[') catch return false;
             const effective_count = holo_registry_plugin_effective_count(registry, index);
             var effective_index: usize = 0;
