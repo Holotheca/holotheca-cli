@@ -139,6 +139,9 @@ extern fn holo_store_build_text_index(dir: [*:0]const u8, key: [*:0]const u8, er
 extern fn holo_store_has_text_index(store: ?*anyopaque) c_int;
 extern fn holo_store_edge_prop_string(store: ?*anyopaque, src: [*:0]const u8, label: [*:0]const u8, dst: [*:0]const u8, key: [*:0]const u8) ?[*:0]const u8;
 extern fn holo_sql_run(store: ?*anyopaque, sql: [*:0]const u8, out: [*]u8, out_cap: usize, error_out: [*]u8, error_len: usize) c_int;
+extern fn holo_sql_run_with_tables(store: ?*anyopaque, tables: ?*anyopaque, sql: [*:0]const u8, out: [*]u8, out_cap: usize, error_out: [*]u8, error_len: usize) c_int;
+extern fn holo_sql_tables_open(store: ?*anyopaque, units_dir: [*:0]const u8, error_out: [*]u8, error_len: usize) ?*anyopaque;
+extern fn holo_sql_tables_free(tables: ?*anyopaque) void;
 
 const HoloAlignResult = extern struct {
     start: usize,
@@ -212,7 +215,7 @@ fn usage() void {
         \\  holotheca store-text-index <store-dir> [property]
         \\  holotheca store-prop <store-dir> <id> <key>
         \\  holotheca store-edge-prop <store-dir> <src> <label> <dst> <key>
-        \\  holotheca sql <store-dir> "SELECT ... FROM nodes ..."
+        \\  holotheca sql <store-dir> [--units <dir>] "SELECT ... FROM nodes|<table> ..."
         \\  holotheca align <haystack-file> <needle> [--min <bp>]
         \\  holotheca verify-sig <public-key-hex> <file>
         \\  global: --public-key <hex> | --publishers <file>  --allow-unsigned (lock loading)
@@ -713,14 +716,41 @@ fn cmdAlign(items: [][:0]const u8) bool {
 }
 fn cmdSql(items: [][:0]const u8) bool {
     if (items.len < 4) {
-        std.debug.print("sql: usage: holotheca sql <store-dir> \"SELECT ... FROM nodes ...\"\n", .{});
+        std.debug.print("sql: usage: holotheca sql <store-dir> [--units <dir>] \"SELECT ... FROM nodes|<table> ...\"\n", .{});
         return false;
     }
     const allocator = std.heap.page_allocator;
     const dir = allocSentinel(allocator, items[2]) orelse return false;
     defer allocator.free(dir);
-    const statement = allocSentinel(allocator, items[3]) orelse return false;
-    defer allocator.free(statement);
+    var units: ?[:0]u8 = null;
+    defer if (units) |u| allocator.free(u);
+    var statement: ?[:0]u8 = null;
+    defer if (statement) |s| allocator.free(s);
+    var index: usize = 3;
+    while (index < items.len) : (index += 1) {
+        if (std.mem.eql(u8, items[index], "--units")) {
+            if (index + 1 >= items.len) {
+                std.debug.print("sql: --units needs a directory\n", .{});
+                return false;
+            }
+            if (units != null) {
+                std.debug.print("sql: --units given twice\n", .{});
+                return false;
+            }
+            units = allocSentinel(allocator, items[index + 1]) orelse return false;
+            index += 1;
+            continue;
+        }
+        if (statement != null) {
+            std.debug.print("sql: unexpected argument {s} (quote the statement)\n", .{items[index]});
+            return false;
+        }
+        statement = allocSentinel(allocator, items[index]) orelse return false;
+    }
+    if (statement == null) {
+        std.debug.print("sql: missing statement\n", .{});
+        return false;
+    }
     var error_buf: [1024]u8 = undefined;
     const store = holo_store_open(dir.ptr, &error_buf, error_buf.len);
     if (store == null) {
@@ -728,9 +758,18 @@ fn cmdSql(items: [][:0]const u8) bool {
         return false;
     }
     defer holo_store_free(store);
+    var tables: ?*anyopaque = null;
+    if (units) |u| {
+        tables = holo_sql_tables_open(store, u.ptr, &error_buf, error_buf.len);
+        if (tables == null) {
+            std.debug.print("sql: {s}\n", .{std.mem.sliceTo(&error_buf, 0)});
+            return false;
+        }
+    }
+    defer if (tables) |t| holo_sql_tables_free(t);
     const out = allocator.alloc(u8, 1024 * 1024) catch return false;
     defer allocator.free(out);
-    if (holo_sql_run(store, statement.ptr, out.ptr, out.len, &error_buf, error_buf.len) != 0) {
+    if (holo_sql_run_with_tables(store, tables, statement.?.ptr, out.ptr, out.len, &error_buf, error_buf.len) != 0) {
         std.debug.print("sql: {s}\n", .{std.mem.sliceTo(&error_buf, 0)});
         return false;
     }
