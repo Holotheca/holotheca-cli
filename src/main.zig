@@ -142,6 +142,9 @@ extern fn holo_sql_run(store: ?*anyopaque, sql: [*:0]const u8, out: [*]u8, out_c
 extern fn holo_sql_run_with_tables(store: ?*anyopaque, tables: ?*anyopaque, sql: [*:0]const u8, out: [*]u8, out_cap: usize, error_out: [*]u8, error_len: usize) c_int;
 extern fn holo_sql_tables_open(store: ?*anyopaque, units_dir: [*:0]const u8, error_out: [*]u8, error_len: usize) ?*anyopaque;
 extern fn holo_sql_tables_free(tables: ?*anyopaque) void;
+extern fn holo_sql_cursor_open(store: ?*anyopaque, tables: ?*anyopaque, sql: [*:0]const u8, error_out: [*]u8, error_len: usize) ?*anyopaque;
+extern fn holo_sql_cursor_next(cursor: ?*anyopaque, out: [*]u8, out_cap: usize, error_out: [*]u8, error_len: usize) c_int;
+extern fn holo_sql_cursor_close(cursor: ?*anyopaque) void;
 
 const HoloAlignResult = extern struct {
     start: usize,
@@ -726,6 +729,7 @@ fn cmdSql(items: [][:0]const u8) bool {
     defer if (units) |u| allocator.free(u);
     var statement: ?[:0]u8 = null;
     defer if (statement) |s| allocator.free(s);
+    var lines = false;
     var index: usize = 3;
     while (index < items.len) : (index += 1) {
         if (std.mem.eql(u8, items[index], "--units")) {
@@ -739,6 +743,10 @@ fn cmdSql(items: [][:0]const u8) bool {
             }
             units = allocSentinel(allocator, items[index + 1]) orelse return false;
             index += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, items[index], "--lines")) {
+            lines = true;
             continue;
         }
         if (statement != null) {
@@ -767,6 +775,37 @@ fn cmdSql(items: [][:0]const u8) bool {
         }
     }
     defer if (tables) |t| holo_sql_tables_free(t);
+    if (lines) {
+        const cursor = holo_sql_cursor_open(store, tables, statement.?.ptr, &error_buf, error_buf.len);
+        if (cursor == null) {
+            std.debug.print("sql: {s}\n", .{std.mem.sliceTo(&error_buf, 0)});
+            return false;
+        }
+        defer holo_sql_cursor_close(cursor);
+        var row: [64 * 1024]u8 = undefined;
+        // Batch stdout writes: one syscall per row made 100k rows take a
+        // minute, while the memory bound stays at 64 KiB.
+        var pending: std.ArrayList(u8) = .empty;
+        defer pending.deinit(allocator);
+        while (true) {
+            const step = holo_sql_cursor_next(cursor, &row, row.len, &error_buf, error_buf.len);
+            if (step < 0) {
+                std.debug.print("sql: {s}\n", .{std.mem.sliceTo(&error_buf, 0)});
+                return false;
+            }
+            if (step == 0) break;
+            pending.appendSlice(allocator, std.mem.sliceTo(&row, 0)) catch return false;
+            pending.append(allocator, '\n') catch return false;
+            if (pending.items.len >= 64 * 1024) {
+                emitRaw(pending.items);
+                pending.clearRetainingCapacity();
+            }
+        }
+        if (pending.items.len > 0) {
+            emitRaw(pending.items);
+        }
+        return true;
+    }
     const out = allocator.alloc(u8, 1024 * 1024) catch return false;
     defer allocator.free(out);
     if (holo_sql_run_with_tables(store, tables, statement.?.ptr, out.ptr, out.len, &error_buf, error_buf.len) != 0) {
