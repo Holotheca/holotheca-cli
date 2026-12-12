@@ -211,6 +211,7 @@ fn usage() void {
         \\  holotheca holoset-pack <root> <files-list> <out.holoset> [--max-file-size <bytes>]
         \\  holotheca holoset-verify <manifest.holoset>
         \\  holotheca holoset-cat <manifest.holoset> <object> [--out <file>]
+        \\  holotheca holoset-gc <manifest.holoset> [--apply]
         \\  holotheca table-stat <file.csv>
         \\  holotheca store-stat <store-dir>
         \\  holotheca store-find <store-dir> <key> <value>
@@ -1074,6 +1075,98 @@ fn cmdHolosetCat(items: [][:0]const u8) bool {
     }
     return true;
 }
+fn cmdHolosetGc(items: [][:0]const u8) bool {
+    if (items.len < 3) {
+        std.debug.print("holoset-gc: usage: holotheca holoset-gc <manifest.holoset> [--apply]\n", .{});
+        return false;
+    }
+    var apply = false;
+    for (items[3..]) |item| {
+        if (std.mem.eql(u8, item, "--apply")) {
+            apply = true;
+        }
+    }
+    const allocator = std.heap.page_allocator;
+    const manifest_path = allocSentinel(allocator, items[2]) orelse return false;
+    defer allocator.free(manifest_path);
+    const manifest_bytes = readFileBytesLimited(allocator, manifest_path, 64 * 1024 * 1024) orelse {
+        std.debug.print("holoset-gc: cannot read {s}\n", .{items[2]});
+        return false;
+    };
+    defer allocator.free(manifest_bytes);
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, manifest_bytes, .{}) catch {
+        std.debug.print("holoset-gc: manifest is not valid JSON\n", .{});
+        return false;
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) {
+        return false;
+    }
+    const chunks = parsed.value.object.get("chunks") orelse {
+        std.debug.print("holoset-gc: manifest has no chunks\n", .{});
+        return false;
+    };
+    if (chunks != .array) {
+        return false;
+    }
+    var referenced = std.StringHashMap(void).init(allocator);
+    defer referenced.deinit();
+    for (chunks.array.items) |chunk| {
+        if (chunk != .object) return false;
+        const path_value = chunk.object.get("path") orelse return false;
+        if (path_value != .string) return false;
+        referenced.put(path_value.string, {}) catch return false;
+    }
+
+    const base_with_ext = std.fs.path.basename(items[2]);
+    const stem = if (std.mem.endsWith(u8, base_with_ext, ".holoset"))
+        base_with_ext[0 .. base_with_ext.len - ".holoset".len]
+    else
+        base_with_ext;
+    const prefix = std.fmt.allocPrint(allocator, "{s}.part-", .{stem}) catch return false;
+    defer allocator.free(prefix);
+    const dir_text = std.fs.path.dirname(items[2]) orelse ".";
+    const dir_abs = std.fs.path.resolve(allocator, &.{dir_text}) catch return false;
+    defer allocator.free(dir_abs);
+    var dir = std.Io.Dir.openDirAbsolute(g_io, dir_abs, .{ .iterate = true }) catch {
+        std.debug.print("holoset-gc: cannot open {s}\n", .{dir_abs});
+        return false;
+    };
+    defer dir.close(g_io);
+    var iterator = dir.iterate();
+    var unreferenced: usize = 0;
+    var kept: usize = 0;
+    while (iterator.next(g_io) catch return false) |entry| {
+        if (entry.kind != .file) {
+            continue;
+        }
+        if (!std.mem.startsWith(u8, entry.name, prefix)) {
+            continue;
+        }
+        if (!std.mem.endsWith(u8, entry.name, ".chunk")) {
+            continue;
+        }
+        if (referenced.contains(entry.name)) {
+            kept += 1;
+            continue;
+        }
+        if (apply) {
+            dir.deleteFile(g_io, entry.name) catch {
+                std.debug.print("holoset-gc: cannot delete {s}\n", .{entry.name});
+                return false;
+            };
+        }
+        std.debug.print("{s} {s}\n", .{ if (apply) "removed" else "unreferenced", entry.name });
+        unreferenced += 1;
+    }
+    if (apply) {
+        std.debug.print("holoset-gc: removed {d} unreferenced chunk(s), kept {d}\n", .{ unreferenced, kept });
+    } else {
+        std.debug.print("holoset-gc: {d} unreferenced chunk(s) (dry run; pass --apply), kept {d}\n", .{ unreferenced, kept });
+    }
+    return true;
+}
+
 fn cmdHolosetVerify(items: [][:0]const u8) bool {
     if (items.len < 3) {
         std.debug.print("holoset-verify: usage: holotheca holoset-verify <manifest.holoset>\n", .{});
@@ -2599,6 +2692,8 @@ pub fn main(init: std.process.Init) !void {
         cmdHolosetCat(items)
     else if (std.mem.eql(u8, command, "holoset-verify"))
         cmdHolosetVerify(items)
+    else if (std.mem.eql(u8, command, "holoset-gc"))
+        cmdHolosetGc(items)
     else if (std.mem.eql(u8, command, "sign-hex"))
         cmdSignHex(items)
     else if (std.mem.eql(u8, command, "verify-sig"))
