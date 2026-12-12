@@ -419,6 +419,153 @@ fn appendEscaped(out: *std.ArrayList(u8), allocator: std.mem.Allocator, text: []
     try out.append(allocator, '"');
 }
 
+const BlobRef = struct { chunk: usize, offset: usize, length: usize };
+
+fn appendBlobJson(
+    allocator: std.mem.Allocator,
+    blobs_json: *std.ArrayList(u8),
+    first_blob: *bool,
+    hash: []const u8,
+    blob: BlobRef,
+) bool {
+    if (!first_blob.*) {
+        blobs_json.append(allocator, ',') catch return false;
+    }
+    first_blob.* = false;
+    const entry = std.fmt.allocPrint(
+        allocator,
+        "\"{s}\":{{\"chunk\":{d},\"offset\":{d},\"length\":{d}}}",
+        .{ hash, blob.chunk, blob.offset, blob.length },
+    ) catch return false;
+    defer allocator.free(entry);
+    blobs_json.appendSlice(allocator, entry) catch return false;
+    return true;
+}
+
+fn flushChunk(
+    allocator: std.mem.Allocator,
+    root: []const u8,
+    out_dir: []const u8,
+    stem: []const u8,
+    chunk_index: *usize,
+    paths: []const []const u8,
+    sizes: []const usize,
+    chunks_json: *std.ArrayList(u8),
+    objects_json: *std.ArrayList(u8),
+    blobs_json: *std.ArrayList(u8),
+    blobs: *std.StringHashMap(BlobRef),
+    first_blob: *bool,
+    first_object: *bool,
+    total_objects: *usize,
+) bool {
+    if (paths.len == 0) {
+        return true;
+    }
+    var file_hashes = std.ArrayList([65]u8).empty;
+    defer file_hashes.deinit(allocator);
+    var entries: std.ArrayList(HoloChunkEntry) = .empty;
+    defer entries.deinit(allocator);
+    var entry_hashes = std.ArrayList([65]u8).empty;
+    defer entry_hashes.deinit(allocator);
+    var names: std.ArrayList([:0]u8) = .empty;
+    defer {
+        for (names.items) |name| allocator.free(name);
+        names.deinit(allocator);
+    }
+    var buffers: std.ArrayList([]u8) = .empty;
+    defer {
+        for (buffers.items) |buffer| allocator.free(buffer);
+        buffers.deinit(allocator);
+    }
+    var pending = std.StringHashMap(usize).init(allocator);
+    defer pending.deinit();
+
+    // Phase 1: hash every file, keep one entry per distinct content.
+    for (paths, 0..) |rel, i| {
+        const file_text = std.fmt.allocPrint(allocator, "{s}/{s}", .{ root, rel }) catch return false;
+        defer allocator.free(file_text);
+        const file = allocSentinel(allocator, file_text) orelse return false;
+        defer allocator.free(file);
+        const bytes = readFileBytesLimited(allocator, file, sizes[i]) orelse return false;
+        var digest: [65]u8 = undefined;
+        holo_sha256_hex(bytes.ptr, bytes.len, &digest);
+        file_hashes.append(allocator, digest) catch return false;
+        const hash = std.mem.sliceTo(&digest, 0);
+        if (blobs.contains(hash) or pending.contains(hash)) {
+            // Content already stored (this chunk or an earlier one): the object
+            // will point at the existing blob.
+            allocator.free(bytes);
+            continue;
+        }
+        const name = allocSentinel(allocator, rel) orelse return false;
+        names.append(allocator, name) catch return false;
+        buffers.append(allocator, bytes) catch return false;
+        entry_hashes.append(allocator, digest) catch return false;
+        pending.put(std.mem.sliceTo(&entry_hashes.items[entry_hashes.items.len - 1], 0), entries.items.len) catch return false;
+        entries.append(allocator, .{ .path = name.ptr, .data = bytes.ptr, .len = bytes.len }) catch return false;
+    }
+
+    // Offsets are a prefix sum, so objects can name their blob before the
+    // chunk is written.
+    var offsets: std.ArrayList(usize) = .empty;
+    defer offsets.deinit(allocator);
+    var offset: usize = 0;
+    for (entries.items) |entry| {
+        offsets.append(allocator, offset) catch return false;
+        offset += entry.len;
+    }
+
+    if (entries.items.len > 0) {
+        const name = std.fmt.allocPrint(allocator, "{s}.part-{d:0>4}.chunk", .{ stem, chunk_index.* }) catch return false;
+        defer allocator.free(name);
+        const full_text = std.fmt.allocPrint(allocator, "{s}/{s}", .{ out_dir, name }) catch return false;
+        defer allocator.free(full_text);
+        const full = allocSentinel(allocator, full_text) orelse return false;
+        defer allocator.free(full);
+        var error_buf: [1024]u8 = undefined;
+        if (holo_chunk_write(full.ptr, entries.items.ptr, entries.items.len, &error_buf, error_buf.len) != 0) {
+            std.debug.print("holoset-pack: chunk {s} failed: {s}\n", .{ name, std.mem.sliceTo(&error_buf, 0) });
+            return false;
+        }
+        const chunk_size = fileSizeOf(full) orelse return false;
+        const chunk_bytes = readFileBytesLimited(allocator, full, chunk_size) orelse return false;
+        defer allocator.free(chunk_bytes);
+        var digest: [65]u8 = undefined;
+        holo_sha256_hex(chunk_bytes.ptr, chunk_bytes.len, &digest);
+        if (chunk_index.* > 0) {
+            chunks_json.append(allocator, ',') catch return false;
+        }
+        const entry_json = std.fmt.allocPrint(
+            allocator,
+            "{{\"path\":\"{s}\",\"bytes\":{d},\"sha256\":\"{s}\"}}",
+            .{ name, chunk_size, std.mem.sliceTo(&digest, 0) },
+        ) catch return false;
+        defer allocator.free(entry_json);
+        chunks_json.appendSlice(allocator, entry_json) catch return false;
+
+        for (entries.items, 0..) |entry, k| {
+            const hash = std.mem.sliceTo(&entry_hashes.items[k], 0);
+            const blob = BlobRef{ .chunk = chunk_index.*, .offset = offsets.items[k], .length = entry.len };
+            blobs.put(hash, blob) catch return false;
+            if (!appendBlobJson(allocator, blobs_json, first_blob, hash, blob)) return false;
+        }
+        chunk_index.* += 1;
+    }
+
+    // Phase 2: emit one object per listed file, in list order.
+    for (paths, 0..) |rel, i| {
+        const hash = std.mem.sliceTo(&file_hashes.items[i], 0);
+        if (!first_object.*) objects_json.append(allocator, ',') catch return false;
+        first_object.* = false;
+        appendEscaped(objects_json, allocator, rel) catch return false;
+        const object_json = std.fmt.allocPrint(allocator, ":{{\"blob\":\"{s}\"}}", .{hash}) catch return false;
+        defer allocator.free(object_json);
+        objects_json.appendSlice(allocator, object_json) catch return false;
+    }
+    total_objects.* += paths.len;
+    return true;
+}
+
 fn cmdHolosetPack(items: [][:0]const u8) bool {
     if (items.len < 5) {
         std.debug.print("holoset-pack: usage: holotheca holoset-pack <root> <files-list> <out.holoset> [--max-file-size <bytes>]\n", .{});
@@ -470,13 +617,18 @@ fn cmdHolosetPack(items: [][:0]const u8) bool {
     var objects_json: std.ArrayList(u8) = .empty;
     defer objects_json.deinit(allocator);
     objects_json.append(allocator, '{') catch return false;
+    var blobs_json: std.ArrayList(u8) = .empty;
+    defer blobs_json.deinit(allocator);
+    blobs_json.append(allocator, '{') catch return false;
+    var blobs = std.StringHashMap(BlobRef).init(allocator);
+    defer blobs.deinit();
 
     var chunk_index: usize = 0;
     var total_objects: usize = 0;
     var total_bytes: usize = 0;
     var pending_bytes: usize = 0;
-    var first_object_total = true;
-    var chunk_offset: usize = 0;
+    var first_object = true;
+    var first_blob = true;
 
     var line_start: usize = 0;
     while (line_start <= list_bytes.len) {
@@ -506,11 +658,10 @@ fn cmdHolosetPack(items: [][:0]const u8) bool {
         const header_reserve = 2048 + 256 * (paths.items.len + 1);
         const budget = if (max_bytes > header_reserve) max_bytes - header_reserve else max_bytes;
         if (paths.items.len > 0 and pending_bytes + size > budget) {
-            if (!flushChunk(allocator, root_text, out_dir, stem, &chunk_index, paths.items, sizes.items, &chunks_json, &objects_json, &total_objects)) {
+            if (!flushChunk(allocator, root_text, out_dir, stem, &chunk_index, paths.items, sizes.items, &chunks_json, &objects_json, &blobs_json, &blobs, &first_blob, &first_object, &total_objects)) {
                 return false;
             }
             pending_bytes = 0;
-            chunk_offset = 0;
             paths.clearRetainingCapacity();
             sizes.clearRetainingCapacity();
         }
@@ -518,40 +669,37 @@ fn cmdHolosetPack(items: [][:0]const u8) bool {
         sizes.append(allocator, size) catch return false;
         pending_bytes += size;
         total_bytes += size;
-        if (!first_object_total) {
-            objects_json.append(allocator, ',') catch return false;
-        }
-        first_object_total = false;
-        appendEscaped(&objects_json, allocator, line) catch return false;
-        const entry = std.fmt.allocPrint(allocator, ":{{\"chunk\":{d},\"offset\":{d},\"length\":{d}}}", .{ chunk_index, chunk_offset, size }) catch return false;
-        objects_json.appendSlice(allocator, entry) catch return false;
-        chunk_offset += size;
         if (newline >= list_bytes.len) break;
     }
     if (paths.items.len > 0) {
-        if (!flushChunk(allocator, root_text, out_dir, stem, &chunk_index, paths.items, sizes.items, &chunks_json, &objects_json, &total_objects)) {
+        if (!flushChunk(allocator, root_text, out_dir, stem, &chunk_index, paths.items, sizes.items, &chunks_json, &objects_json, &blobs_json, &blobs, &first_blob, &first_object, &total_objects)) {
             return false;
         }
     }
     chunks_json.append(allocator, ']') catch return false;
     objects_json.append(allocator, '}') catch return false;
+    blobs_json.append(allocator, '}') catch return false;
 
     var manifest: std.ArrayList(u8) = .empty;
     defer manifest.deinit(allocator);
     const head = std.fmt.allocPrint(
         allocator,
-        "{{\"version\":1,\"kind\":\"holoset\",\"id\":\"{s}\",\"chunk_limit\":{d},\"chunks\":",
+        "{{\"version\":2,\"kind\":\"holoset\",\"id\":\"{s}\",\"chunk_limit\":{d},\"codec\":0,\"chunks\":",
         .{ stem, max_bytes },
     ) catch return false;
+    defer allocator.free(head);
     manifest.appendSlice(allocator, head) catch return false;
     manifest.appendSlice(allocator, chunks_json.items) catch return false;
+    manifest.appendSlice(allocator, ",\"blobs\":") catch return false;
+    manifest.appendSlice(allocator, blobs_json.items) catch return false;
     manifest.appendSlice(allocator, ",\"objects\":") catch return false;
     manifest.appendSlice(allocator, objects_json.items) catch return false;
     const tail = std.fmt.allocPrint(
         allocator,
-        ",\"counts\":{{\"chunks\":{d},\"objects\":{d},\"bytes\":{d}}}}}",
-        .{ chunk_index, total_objects, total_bytes },
+        ",\"counts\":{{\"chunks\":{d},\"objects\":{d},\"blobs\":{d},\"bytes\":{d}}}}}",
+        .{ chunk_index, total_objects, blobs.count(), total_bytes },
     ) catch return false;
+    defer allocator.free(tail);
     manifest.appendSlice(allocator, tail) catch return false;
 
     const out_sentinel = allocSentinel(allocator, items[4]) orelse return false;
@@ -571,89 +719,21 @@ fn cmdHolosetPack(items: [][:0]const u8) bool {
     const written = fwrite(manifest.items.ptr, 1, manifest.items.len, file);
     const closed = fclose(file);
     if (written != manifest.items.len or closed != 0) {
-        std.debug.print("holoset-pack: short write\n", .{});
-        _ = remove(tmp_sentinel.ptr);
+        std.debug.print("holoset-pack: cannot write {s}\n", .{tmp_text});
         return false;
     }
     var replace_error: [1024]u8 = undefined;
     if (holo_file_replace(tmp_sentinel.ptr, out_sentinel.ptr, &replace_error, replace_error.len) != 0) {
         std.debug.print("holoset-pack: cannot replace {s}: {s}\n", .{ items[4], std.mem.sliceTo(&replace_error, 0) });
-        _ = remove(tmp_sentinel.ptr);
         return false;
     }
-    var out_buf: [256]u8 = undefined;
-    const summary = std.fmt.bufPrint(&out_buf, "{{\"packed\":true,\"chunks\":{d},\"objects\":{d},\"bytes\":{d}}}\n", .{ chunk_index, total_objects, total_bytes }) catch return false;
-    emitRaw(summary);
-    return true;
-}
-
-fn flushChunk(
-    allocator: std.mem.Allocator,
-    root: []const u8,
-    out_dir: []const u8,
-    stem: []const u8,
-    chunk_index: *usize,
-    paths: []const []const u8,
-    sizes: []const usize,
-    chunks_json: *std.ArrayList(u8),
-    objects_json: *std.ArrayList(u8),
-    total_objects: *usize,
-) bool {
-    _ = objects_json;
-    const name = std.fmt.allocPrint(allocator, "{s}.part-{d:0>4}.chunk", .{ stem, chunk_index.* }) catch return false;
-    defer allocator.free(name);
-    const full_text = std.fmt.allocPrint(allocator, "{s}/{s}", .{ out_dir, name }) catch return false;
-    const full = allocSentinel(allocator, full_text) orelse return false;
-    defer allocator.free(full);
-
-    var entries = allocator.alloc(HoloChunkEntry, paths.len) catch return false;
-    defer allocator.free(entries);
-    var name_sentinels = allocator.alloc([:0]u8, paths.len) catch return false;
-    defer {
-        for (name_sentinels) |sentinel| allocator.free(sentinel);
-        allocator.free(name_sentinels);
-    }
-    var buffers = allocator.alloc([]u8, paths.len) catch return false;
-    var loaded: usize = 0;
-    defer {
-        for (buffers[0..loaded]) |buffer| allocator.free(buffer);
-        allocator.free(buffers);
-    }
-    for (paths, 0..) |rel, i| {
-        name_sentinels[i] = allocSentinel(allocator, rel) orelse return false;
-        const file_text = std.fmt.allocPrint(allocator, "{s}/{s}", .{ root, rel }) catch return false;
-        const file = allocSentinel(allocator, file_text) orelse return false;
-        const bytes = readFileBytesLimited(allocator, file, sizes[i]) orelse {
-            allocator.free(file);
-            return false;
-        };
-        allocator.free(file);
-        buffers[i] = bytes;
-        loaded += 1;
-        entries[i] = .{ .path = name_sentinels[i].ptr, .data = bytes.ptr, .len = bytes.len };
-    }
-    var error_buf: [1024]u8 = undefined;
-    if (holo_chunk_write(full.ptr, entries.ptr, entries.len, &error_buf, error_buf.len) != 0) {
-        std.debug.print("holoset-pack: chunk {s} failed: {s}\n", .{ name, std.mem.sliceTo(&error_buf, 0) });
-        return false;
-    }
-    const chunk_size = fileSizeOf(full) orelse return false;
-    const chunk_bytes = readFileBytesLimited(allocator, full, chunk_size) orelse return false;
-    defer allocator.free(chunk_bytes);
-    var digest: [65]u8 = undefined;
-    holo_sha256_hex(chunk_bytes.ptr, chunk_bytes.len, &digest);
-    if (chunk_index.* > 0) {
-        chunks_json.append(allocator, ',') catch return false;
-    }
-    const entry_json = std.fmt.allocPrint(
+    const summary = std.fmt.allocPrint(
         allocator,
-        "{{\"path\":\"{s}\",\"bytes\":{d},\"sha256\":\"{s}\"}}",
-        .{ name, chunk_size, std.mem.sliceTo(&digest, 0) },
+        "{{\"packed\":true,\"chunks\":{d},\"objects\":{d},\"blobs\":{d},\"bytes\":{d}}}\n",
+        .{ chunk_index, total_objects, blobs.count(), total_bytes },
     ) catch return false;
-    defer allocator.free(entry_json);
-    chunks_json.appendSlice(allocator, entry_json) catch return false;
-    total_objects.* += paths.len;
-    chunk_index.* += 1;
+    defer allocator.free(summary);
+    emitRaw(summary);
     return true;
 }
 
@@ -1022,9 +1102,25 @@ fn cmdHolosetCat(items: [][:0]const u8) bool {
         return false;
     };
     if (entry != .object) return false;
-    const chunk_value = entry.object.get("chunk") orelse return false;
-    const offset_value = entry.object.get("offset") orelse return false;
-    const length_value = entry.object.get("length") orelse return false;
+    // v2 objects point at a content-addressed blob; v1 stored the location
+    // directly on the object.
+    var location = entry;
+    if (entry.object.get("blob")) |blob_value| {
+        if (blob_value != .string) return false;
+        const blobs = parsed.value.object.get("blobs") orelse {
+            std.debug.print("holoset-cat: manifest has no blobs table\n", .{});
+            return false;
+        };
+        if (blobs != .object) return false;
+        location = blobs.object.get(blob_value.string) orelse {
+            std.debug.print("holoset-cat: manifest has no blob {s}\n", .{blob_value.string});
+            return false;
+        };
+        if (location != .object) return false;
+    }
+    const chunk_value = location.object.get("chunk") orelse return false;
+    const offset_value = location.object.get("offset") orelse return false;
+    const length_value = location.object.get("length") orelse return false;
     if (chunk_value != .integer or offset_value != .integer or length_value != .integer) return false;
     const chunks = parsed.value.object.get("chunks") orelse return false;
     if (chunks != .array) return false;
@@ -1196,10 +1292,11 @@ fn cmdHolosetVerify(items: [][:0]const u8) bool {
         std.debug.print("holoset-verify: manifest has no version\n", .{});
         return false;
     };
-    if (version_value != .integer or version_value.integer != 1) {
-        std.debug.print("holoset-verify: unsupported manifest version (want 1)\n", .{});
+    if (version_value != .integer or (version_value.integer != 1 and version_value.integer != 2)) {
+        std.debug.print("holoset-verify: unsupported manifest version (want 1 or 2)\n", .{});
         return false;
     }
+    const manifest_version: i64 = version_value.integer;
     const kind_value = parsed.value.object.get("kind") orelse {
         std.debug.print("holoset-verify: manifest has no kind\n", .{});
         return false;
@@ -1219,6 +1316,8 @@ fn cmdHolosetVerify(items: [][:0]const u8) bool {
     const dir = std.fs.path.dirname(items[2]) orelse ".";
     var failures: usize = 0;
     var checked: usize = 0;
+    var chunk_sizes: std.ArrayList(usize) = .empty;
+    defer chunk_sizes.deinit(allocator);
     for (chunks_value.array.items, 0..) |chunk, index| {
         if (chunk != .object) {
             std.debug.print("holoset-verify: chunk {d} is not an object\n", .{index});
@@ -1258,13 +1357,81 @@ fn cmdHolosetVerify(items: [][:0]const u8) bool {
             failures += 1;
         } else {
             checked += 1;
+            chunk_sizes.append(allocator, fileSizeOf(full) orelse 0) catch return false;
         }
+    }
+    const objects_value = parsed.value.object.get("objects") orelse {
+        std.debug.print("holoset-verify: manifest has no objects\n", .{});
+        return false;
+    };
+    if (objects_value != .object) {
+        std.debug.print("holoset-verify: objects is not an object\n", .{});
+        return false;
+    }
+    const blobs_value = parsed.value.object.get("blobs");
+    var objects_checked: usize = 0;
+    for (objects_value.object.keys()) |key| {
+        var location = objects_value.object.get(key).?;
+        if (location != .object) {
+            failures += 1;
+            continue;
+        }
+        if (manifest_version == 2) {
+            const blob_value = location.object.get("blob") orelse {
+                std.debug.print("holoset-verify: object {s} has no blob\n", .{key});
+                failures += 1;
+                continue;
+            };
+            if (blob_value != .string or blobs_value == null or blobs_value.? != .object) {
+                failures += 1;
+                continue;
+            }
+            location = blobs_value.?.object.get(blob_value.string) orelse {
+                std.debug.print("holoset-verify: object {s} points at a missing blob\n", .{key});
+                failures += 1;
+                continue;
+            };
+            if (location != .object) {
+                failures += 1;
+                continue;
+            }
+        }
+        const chunk_value = location.object.get("chunk") orelse {
+            failures += 1;
+            continue;
+        };
+        const offset_value = location.object.get("offset") orelse {
+            failures += 1;
+            continue;
+        };
+        const length_value = location.object.get("length") orelse {
+            failures += 1;
+            continue;
+        };
+        if (chunk_value != .integer or offset_value != .integer or length_value != .integer) {
+            failures += 1;
+            continue;
+        }
+        const chunk_index: usize = @intCast(chunk_value.integer);
+        if (chunk_index >= chunk_sizes.items.len) {
+            std.debug.print("holoset-verify: object {s} names chunk {d}, out of range\n", .{ key, chunk_index });
+            failures += 1;
+            continue;
+        }
+        const offset: usize = @intCast(offset_value.integer);
+        const length: usize = @intCast(length_value.integer);
+        if (offset + length > chunk_sizes.items[chunk_index]) {
+            std.debug.print("holoset-verify: object {s} exceeds its chunk\n", .{key});
+            failures += 1;
+            continue;
+        }
+        objects_checked += 1;
     }
     var out_buf: [256]u8 = undefined;
     const summary = std.fmt.bufPrint(
         &out_buf,
-        "{{\"verified\":{s},\"chunks_ok\":{d},\"failures\":{d}}}\n",
-        .{ if (failures == 0) "true" else "false", checked, failures },
+        "{{\"verified\":{s},\"chunks_ok\":{d},\"objects_ok\":{d},\"failures\":{d}}}\n",
+        .{ if (failures == 0) "true" else "false", checked, objects_checked, failures },
     ) catch return false;
     emitRaw(summary);
     return failures == 0;
