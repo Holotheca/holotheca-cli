@@ -137,6 +137,9 @@ extern fn holo_store_build_index(dir: [*:0]const u8, error_out: [*]u8, error_len
 extern fn holo_store_has_index(store: ?*anyopaque) c_int;
 extern fn holo_store_build_text_index(dir: [*:0]const u8, key: [*:0]const u8, error_out: [*]u8, error_len: usize) c_int;
 extern fn holo_store_has_text_index(store: ?*anyopaque) c_int;
+extern fn holo_store_text_index_state(store: ?*anyopaque) c_int;
+extern fn holo_store_match_ex(store: ?*anyopaque, query: [*:0]const u8, out: ?[*]usize, offsets: ?[*]usize, cap: usize, status: *c_int) usize;
+extern fn holo_store_match_phrase_ex(store: ?*anyopaque, query: [*:0]const u8, gap: usize, out: ?[*]usize, offsets: ?[*]usize, scores: ?[*]f64, cap: usize, status: *c_int) usize;
 extern fn holo_store_edge_prop_string(store: ?*anyopaque, src: [*:0]const u8, label: [*:0]const u8, dst: [*:0]const u8, key: [*:0]const u8) ?[*:0]const u8;
 extern fn holo_sql_run(store: ?*anyopaque, sql: [*:0]const u8, out: [*]u8, out_cap: usize, error_out: [*]u8, error_len: usize) c_int;
 extern fn holo_sql_run_with_tables(store: ?*anyopaque, tables: ?*anyopaque, sql: [*:0]const u8, out: [*]u8, out_cap: usize, error_out: [*]u8, error_len: usize) c_int;
@@ -214,9 +217,18 @@ fn usage() void {
         \\  holotheca holoset-gc <manifest.holoset> [--apply]
         \\  holotheca table-stat <file.csv>
         \\  holotheca store-stat <store-dir>
+        \\  holotheca store-query [--phrase] <store-dir> <query>
         \\  holotheca store-find <store-dir> <key> <value>
         \\  holotheca store-index <store-dir>
         \\  holotheca store-text-index <store-dir> [property]
+        \\  holotheca snapshot import <source-dir> <root-dir>
+        \\  holotheca snapshot current <root-dir>
+        \\  holotheca snapshot list <root-dir>
+        \\  holotheca snapshot verify <root-dir> [generation]
+        \\  holotheca snapshot rebuild-index <root-dir>
+        \\  holotheca snapshot rollback <root-dir> <generation>
+        \\  holotheca snapshot reclaim <root-dir> [generation]
+        \\  holotheca snapshot retain|unretain <root-dir> <generation>
         \\  holotheca store-prop <store-dir> <id> <key>
         \\  holotheca store-edge-prop <store-dir> <src> <label> <dst> <key>
         \\  holotheca sql <store-dir> [--units <dir>] "SELECT ... FROM nodes|<table> ..."
@@ -752,10 +764,302 @@ fn cmdStoreStat(items: [][:0]const u8) bool {
         return false;
     }
     defer holo_store_free(store);
-    var out: [256]u8 = undefined;
-    const text = std.fmt.bufPrint(&out, "{{\"nodes\":{d},\"edges\":{d},\"indexed\":{s},\"text_indexed\":{s}}}\n", .{ holo_store_node_count(store), holo_store_edge_count(store), if (holo_store_has_index(store) != 0) "true" else "false", if (holo_store_has_text_index(store) != 0) "true" else "false" }) catch return false;
+    var out: [320]u8 = undefined;
+    const text = std.fmt.bufPrint(&out, "{{\"nodes\":{d},\"edges\":{d},\"indexed\":{s},\"text_indexed\":{s},\"text_index_state\":\"{s}\"}}\n", .{ holo_store_node_count(store), holo_store_edge_count(store), if (holo_store_has_index(store) != 0) "true" else "false", if (holo_store_has_text_index(store) != 0) "true" else "false", textIndexStateName(holo_store_text_index_state(store)) }) catch return false;
     emitRaw(text);
     return true;
+}
+
+/// Reports how a query was answered, separately from the index state: an
+/// answer can be complete (degraded) even when the index is not usable.
+fn cmdStoreQuery(items: [][:0]const u8) bool {
+    if (items.len < 4) {
+        std.debug.print("store-query: usage: holotheca store-query [--phrase] <store-dir> <query>\n", .{});
+        return false;
+    }
+    var at: usize = 2;
+    var phrase = false;
+    if (std.mem.eql(u8, items[at], "--phrase")) {
+        phrase = true;
+        at += 1;
+    }
+    if (items.len < at + 2) {
+        std.debug.print("store-query: usage: holotheca store-query [--phrase] <store-dir> <query>\n", .{});
+        return false;
+    }
+    const allocator = std.heap.page_allocator;
+    const dir = allocSentinel(allocator, items[at]) orelse return false;
+    defer allocator.free(dir);
+    const query = allocSentinel(allocator, items[at + 1]) orelse return false;
+    defer allocator.free(query);
+    var error_buf: [1024]u8 = undefined;
+    const store = holo_store_open(dir.ptr, &error_buf, error_buf.len);
+    if (store == null) {
+        std.debug.print("store-query: {s}\n", .{std.mem.sliceTo(&error_buf, 0)});
+        return false;
+    }
+    defer holo_store_free(store);
+    const state = holo_store_text_index_state(store);
+    const total = holo_store_node_count(store);
+    const hits = allocator.alloc(usize, total + 1) catch return false;
+    defer allocator.free(hits);
+    var status: c_int = 0;
+    const count = if (phrase)
+        holo_store_match_phrase_ex(store, query.ptr, 0, hits.ptr, null, null, hits.len, &status)
+    else
+        holo_store_match_ex(store, query.ptr, hits.ptr, null, hits.len, &status);
+    const reason = if (status == 1)
+        (if (state == 1) "the index became unusable during the query; answered by scanning" else "no usable index; answered by scanning")
+    else if (status == 2)
+        "the query could not complete (out of memory); the count is not a result"
+    else
+        "";
+    var out: [512]u8 = undefined;
+    const text = std.fmt.bufPrint(&out, "{{\"count\":{d},\"status\":\"{s}\",\"index_state\":\"{s}\",\"reason\":\"{s}\"}}\n", .{
+        count, queryStatusName(status), textIndexStateName(state), reason,
+    }) catch return false;
+    emitRaw(text);
+    return true;
+}
+
+fn textIndexStateName(state: c_int) []const u8 {
+    return switch (state) {
+        0 => "none",
+        1 => "valid",
+        2 => "stale",
+        else => "unknown",
+    };
+}
+
+fn queryStatusName(status: c_int) []const u8 {
+    return switch (status) {
+        0 => "ok",
+        1 => "degraded",
+        2 => "failed",
+        else => "unknown",
+    };
+}
+
+// Managed snapshots (plan tasks S1-S5). The struct layout mirrors
+// include/holo/store.h exactly; it is declared by hand like the other C ABI
+// types in this file.
+const HoloSnapshotInfo = extern struct {
+    generation: [32]u8,
+    source_sha256: [65]u8,
+    data_id: [65]u8,
+    index_id: [65]u8,
+    text_key: [256]u8,
+    algorithm: [32]u8,
+    index_definition_id: [65]u8,
+    nodes: i64,
+    edges: i64,
+};
+
+extern fn holo_store_is_managed(dir: [*:0]const u8) c_int;
+extern fn holo_snapshot_import(source_dir: [*:0]const u8, root_dir: [*:0]const u8, error_out: [*]u8, error_len: usize) c_int;
+extern fn holo_snapshot_current(root_dir: [*:0]const u8, out: *HoloSnapshotInfo, error_out: [*]u8, error_len: usize) c_int;
+extern fn holo_snapshot_list(root_dir: [*:0]const u8, out: ?[*][32]u8, cap: usize) usize;
+extern fn holo_snapshot_verify(root_dir: [*:0]const u8, generation: ?[*:0]const u8, error_out: [*]u8, error_len: usize) c_int;
+extern fn holo_snapshot_rebuild_index(root_dir: [*:0]const u8, error_out: [*]u8, error_len: usize) c_int;
+extern fn holo_snapshot_rollback(root_dir: [*:0]const u8, generation: [*:0]const u8, error_out: [*]u8, error_len: usize) c_int;
+
+const HoloSnapshotReclaim = extern struct {
+    generation: [32]u8,
+    bytes: i64,
+    is_current: c_int,
+    is_fallback: c_int,
+    is_retained: c_int,
+    has_reader: c_int,
+    manifest_ok: c_int,
+    deep_verified: c_int,
+    candidate: c_int,
+    reason: [128]u8,
+};
+extern fn holo_snapshot_reclaim_preview(root_dir: [*:0]const u8, out: ?[*]HoloSnapshotReclaim, cap: usize) usize;
+extern fn holo_snapshot_reclaim(root_dir: [*:0]const u8, generation: [*:0]const u8, error_out: [*]u8, error_len: usize) c_int;
+extern fn holo_snapshot_retain(root_dir: [*:0]const u8, generation: [*:0]const u8, retained: c_int, error_out: [*]u8, error_len: usize) c_int;
+
+fn zigSlice(buffer: []const u8) []const u8 {
+    const end = std.mem.indexOfScalar(u8, buffer, 0) orelse buffer.len;
+    return buffer[0..end];
+}
+
+fn cmdSnapshot(items: [][:0]const u8) bool {
+    if (items.len < 4) {
+        std.debug.print("snapshot: usage: holotheca snapshot <import|current|list|verify|rebuild-index|rollback> <root> [source|generation]\n", .{});
+        return false;
+    }
+    const allocator = std.heap.page_allocator;
+    const action = items[2];
+    const root = allocSentinel(allocator, items[3]) orelse return false;
+    defer allocator.free(root);
+    var error_buf: [1024]u8 = undefined;
+
+    if (std.mem.eql(u8, action, "import")) {
+        if (items.len < 5) {
+            std.debug.print("snapshot import: usage: holotheca snapshot import <source-dir> <root-dir>\n", .{});
+            return false;
+        }
+        // For import the first path is the source and the second is the root.
+        const source = root;
+        const target = allocSentinel(allocator, items[4]) orelse return false;
+        defer allocator.free(target);
+        if (holo_snapshot_import(source.ptr, target.ptr, &error_buf, error_buf.len) != 0) {
+            std.debug.print("snapshot import: {s}\n", .{std.mem.sliceTo(&error_buf, 0)});
+            return false;
+        }
+        var info: HoloSnapshotInfo = undefined;
+        if (holo_snapshot_current(target.ptr, &info, &error_buf, error_buf.len) != 0) {
+            std.debug.print("snapshot import: {s}\n", .{std.mem.sliceTo(&error_buf, 0)});
+            return false;
+        }
+        var out: [1024]u8 = undefined;
+        const text = std.fmt.bufPrint(&out, "{{\"imported\":true,\"generation\":\"{s}\",\"data_id\":\"{s}\",\"index_id\":\"{s}\",\"text_key\":\"{s}\",\"nodes\":{d},\"edges\":{d}}}\n", .{
+            zigSlice(&info.generation), zigSlice(&info.data_id), zigSlice(&info.index_id), zigSlice(&info.text_key), info.nodes, info.edges,
+        }) catch return false;
+        emitRaw(text);
+        return true;
+    }
+    if (std.mem.eql(u8, action, "current")) {
+        var info: HoloSnapshotInfo = undefined;
+        if (holo_snapshot_current(root.ptr, &info, &error_buf, error_buf.len) != 0) {
+            std.debug.print("snapshot current: {s}\n", .{std.mem.sliceTo(&error_buf, 0)});
+            return false;
+        }
+        var out: [1536]u8 = undefined;
+        const text = std.fmt.bufPrint(&out, "{{\"generation\":\"{s}\",\"source_sha256\":\"{s}\",\"data_id\":\"{s}\",\"index_id\":\"{s}\",\"text_key\":\"{s}\",\"algorithm\":\"{s}\",\"index_definition_id\":\"{s}\",\"nodes\":{d},\"edges\":{d}}}\n", .{
+            zigSlice(&info.generation), zigSlice(&info.source_sha256), zigSlice(&info.data_id), zigSlice(&info.index_id), zigSlice(&info.text_key), zigSlice(&info.algorithm), zigSlice(&info.index_definition_id), info.nodes, info.edges,
+        }) catch return false;
+        emitRaw(text);
+        return true;
+    }
+    if (std.mem.eql(u8, action, "list")) {
+        const count = holo_snapshot_list(root.ptr, null, 0);
+        const names = allocator.alloc([32]u8, count) catch return false;
+        defer allocator.free(names);
+        _ = holo_snapshot_list(root.ptr, names.ptr, names.len);
+        const out = allocator.alloc(u8, count * 40 + 32) catch return false;
+        defer allocator.free(out);
+        var stream = std.Io.Writer.fixed(out);
+        stream.writeAll("{\"generations\":[") catch return false;
+        var i: usize = 0;
+        while (i < count) : (i += 1) {
+            if (i != 0) stream.writeAll(",") catch return false;
+            stream.print("\"{s}\"", .{zigSlice(&names[i])}) catch return false;
+        }
+        stream.writeAll("]}\n") catch return false;
+        emitRaw(stream.buffered());
+        return true;
+    }
+    if (std.mem.eql(u8, action, "verify")) {
+        const generation: ?[*:0]const u8 = if (items.len >= 5) blk: {
+            const name = allocSentinel(allocator, items[4]) orelse return false;
+            break :blk name.ptr;
+        } else null;
+        if (holo_snapshot_verify(root.ptr, generation, &error_buf, error_buf.len) != 0) {
+            std.debug.print("snapshot verify: {s}\n", .{std.mem.sliceTo(&error_buf, 0)});
+            return false;
+        }
+        emitRaw("{\"verified\":true}\n");
+        return true;
+    }
+    if (std.mem.eql(u8, action, "rebuild-index")) {
+        if (holo_snapshot_rebuild_index(root.ptr, &error_buf, error_buf.len) != 0) {
+            std.debug.print("snapshot rebuild-index: {s}\n", .{std.mem.sliceTo(&error_buf, 0)});
+            return false;
+        }
+        var info: HoloSnapshotInfo = undefined;
+        if (holo_snapshot_current(root.ptr, &info, &error_buf, error_buf.len) != 0) {
+            std.debug.print("snapshot rebuild-index: {s}\n", .{std.mem.sliceTo(&error_buf, 0)});
+            return false;
+        }
+        var out: [256]u8 = undefined;
+        const text = std.fmt.bufPrint(&out, "{{\"rebuilt\":true,\"generation\":\"{s}\",\"index_id\":\"{s}\"}}\n", .{
+            zigSlice(&info.generation), zigSlice(&info.index_id),
+        }) catch return false;
+        emitRaw(text);
+        return true;
+    }
+    if (std.mem.eql(u8, action, "rollback")) {
+        if (items.len < 5) {
+            std.debug.print("snapshot rollback: usage: holotheca snapshot rollback <root> <generation>\n", .{});
+            return false;
+        }
+        const name = allocSentinel(allocator, items[4]) orelse return false;
+        defer allocator.free(name);
+        if (holo_snapshot_rollback(root.ptr, name.ptr, &error_buf, error_buf.len) != 0) {
+            std.debug.print("snapshot rollback: {s}\n", .{std.mem.sliceTo(&error_buf, 0)});
+            return false;
+        }
+        var out: [128]u8 = undefined;
+        const text = std.fmt.bufPrint(&out, "{{\"rolled_back\":\"{s}\"}}\n", .{items[4]}) catch return false;
+        emitRaw(text);
+        return true;
+    }
+    if (std.mem.eql(u8, action, "reclaim")) {
+        if (items.len < 5) {
+            // Preview only: deleting anything needs an explicit generation.
+            const count = holo_snapshot_reclaim_preview(root.ptr, null, 0);
+            const entries = allocator.alloc(HoloSnapshotReclaim, count) catch return false;
+            defer allocator.free(entries);
+            _ = holo_snapshot_reclaim_preview(root.ptr, entries.ptr, entries.len);
+            const out = allocator.alloc(u8, count * 512 + 64) catch return false;
+            defer allocator.free(out);
+            var stream = std.Io.Writer.fixed(out);
+            stream.writeAll("{\"generations\":[") catch return false;
+            var i: usize = 0;
+            while (i < count) : (i += 1) {
+                if (i != 0) stream.writeAll(",") catch return false;
+                stream.print(
+                    "{{\"generation\":\"{s}\",\"bytes\":{d},\"candidate\":{s},\"is_current\":{s},\"is_fallback\":{s},\"is_retained\":{s},\"has_reader\":{s},\"manifest_ok\":{s},\"deep_verified\":{s},\"reason\":\"{s}\"}}",
+                    .{
+                        zigSlice(&entries[i].generation),
+                        entries[i].bytes,
+                        if (entries[i].candidate != 0) "true" else "false",
+                        if (entries[i].is_current != 0) "true" else "false",
+                        if (entries[i].is_fallback != 0) "true" else "false",
+                        if (entries[i].is_retained != 0) "true" else "false",
+                        if (entries[i].has_reader != 0) "true" else "false",
+                        if (entries[i].manifest_ok != 0) "true" else "false",
+                        if (entries[i].deep_verified != 0) "true" else "false",
+                        zigSlice(&entries[i].reason),
+                    },
+                ) catch return false;
+            }
+            stream.writeAll("]}\n") catch return false;
+            emitRaw(stream.buffered());
+            return true;
+        }
+        const name = allocSentinel(allocator, items[4]) orelse return false;
+        defer allocator.free(name);
+        if (holo_snapshot_reclaim(root.ptr, name.ptr, &error_buf, error_buf.len) != 0) {
+            std.debug.print("snapshot reclaim: {s}\n", .{std.mem.sliceTo(&error_buf, 0)});
+            return false;
+        }
+        var out: [128]u8 = undefined;
+        const text = std.fmt.bufPrint(&out, "{{\"reclaimed\":\"{s}\"}}\n", .{items[4]}) catch return false;
+        emitRaw(text);
+        return true;
+    }
+    if (std.mem.eql(u8, action, "retain") or std.mem.eql(u8, action, "unretain")) {
+        if (items.len < 5) {
+            std.debug.print("snapshot {s}: usage: holotheca snapshot {s} <root> <generation>\n", .{ action, action });
+            return false;
+        }
+        const name = allocSentinel(allocator, items[4]) orelse return false;
+        defer allocator.free(name);
+        const retained: c_int = if (std.mem.eql(u8, action, "retain")) 1 else 0;
+        if (holo_snapshot_retain(root.ptr, name.ptr, retained, &error_buf, error_buf.len) != 0) {
+            std.debug.print("snapshot {s}: {s}\n", .{ action, std.mem.sliceTo(&error_buf, 0) });
+            return false;
+        }
+        var out: [160]u8 = undefined;
+        const text = std.fmt.bufPrint(&out, "{{\"{s}\":\"{s}\"}}\n", .{ action, items[4] }) catch return false;
+        emitRaw(text);
+        return true;
+    }
+    std.debug.print("snapshot: unknown action '{s}'\n", .{action});
+    return false;
 }
 
 fn cmdAlign(items: [][:0]const u8) bool {
@@ -2839,6 +3143,10 @@ pub fn main(init: std.process.Init) !void {
         cmdHolosetPack(items)
     else if (std.mem.eql(u8, command, "store-stat"))
         cmdStoreStat(items)
+    else if (std.mem.eql(u8, command, "store-query"))
+        cmdStoreQuery(items)
+    else if (std.mem.eql(u8, command, "snapshot"))
+        cmdSnapshot(items)
     else if (std.mem.eql(u8, command, "align"))
         cmdAlign(items)
     else if (std.mem.eql(u8, command, "sql"))
