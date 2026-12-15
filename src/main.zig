@@ -2,6 +2,11 @@
 // Holotheca CLI: thin shell over the C core. Plugins are loaded at runtime.
 
 const std = @import("std");
+const recmod = @import("records.zig");
+// The CLI shares the SDK's byte-order primitives with the plugins, so the
+// argument encoding and the result decoding cannot drift. Nothing from the
+// plugin ABI is linked: plugins stay runtime-loaded through the core C API.
+const sdk = @import("holo_sdk");
 
 extern fn holo_registry_new() ?*anyopaque;
 extern fn holo_registry_free(registry: ?*anyopaque) void;
@@ -208,6 +213,8 @@ fn usage() void {
         \\  holotheca unpack <file.holo> <dest-dir>
         \\  holotheca plugins <plugin.dll>...
         \\  holotheca query <plugin.dll> <unit-root> <json-request|@file> [--require <capability>]
+        \\  holotheca stream <plugin.dll> <unit-root> <json-request|@file> [--require <cap>]
+        \\                  [--max-chunks <n>] [--records]   (raw bytes to stdout)
         \\  holotheca pubkey <secret-key-hex>
         \\  holotheca sign <secret-key-hex> <file>
         \\  holotheca sign-hex <secret-key-hex> <file>   (prints the 128-hex signature)
@@ -1860,26 +1867,15 @@ fn emitTextOp(op: []const u8, text: []const u8) void {
 }
 
 fn readU64(bytes: []const u8) u64 {
-    var value: u64 = 0;
-    var index: usize = 0;
-    while (index < 8) : (index += 1) {
-        value |= @as(u64, bytes[index]) << @intCast(index * 8);
-    }
-    return value;
+    return sdk.readU64le(bytes);
 }
 
 fn readU32(bytes: []const u8) u32 {
-    return @as(u32, bytes[0]) |
-        (@as(u32, bytes[1]) << 8) |
-        (@as(u32, bytes[2]) << 16) |
-        (@as(u32, bytes[3]) << 24);
+    return sdk.readU32le(bytes);
 }
 
 fn putU32(bytes: []u8, value: u32) void {
-    bytes[0] = @truncate(value);
-    bytes[1] = @truncate(value >> 8);
-    bytes[2] = @truncate(value >> 16);
-    bytes[3] = @truncate(value >> 24);
+    sdk.writeU32le(bytes, value);
 }
 
 fn cmdDemo(args: []const [:0]const u8) bool {
@@ -2219,6 +2215,327 @@ fn cmdQuery(args: []const [:0]const u8) bool {
 
     std.debug.print("query: unsupported op {s}\n", .{op});
     return false;
+}
+
+extern fn holo_registry_stream(
+    registry: ?*anyopaque,
+    index: c_int,
+    op: [*:0]const u8,
+    args: ?[*]const u8,
+    args_len: usize,
+    sink: *const fn (?*anyopaque, ?[*]const u8, usize, u64, c_int) callconv(.c) c_int,
+    sink_ctx: ?*anyopaque,
+    max_chunks: usize,
+    out_stopped: *c_int,
+    error_out: [*]u8,
+    error_len: usize,
+) c_int;
+
+/// Writes one stream block to a file descriptor, optionally decoding the
+/// search record layout into text lines. The host never interprets the block;
+/// the CLI may, because its output format is user facing.
+const StreamSink = struct {
+    records: bool,
+    v2: bool,
+    bytes: u64 = 0,
+    blocks: usize = 0,
+    failed: bool = false,
+    started_ms: i64 = 0,
+    first_block_ms: i64 = -1,
+    decoder: recmod.Decoder = .{ .v2 = false },
+};
+
+const builtin = @import("builtin");
+
+const Timespec = extern struct { tv_sec: c_longlong, tv_nsec: c_long };
+extern fn timespec_get(ts: *Timespec, base: c_int) c_int;
+
+/// Wall-clock milliseconds for the "time to first block" line. Zig 0.17 moved
+/// clocks behind std.Io, so the C11 call is used directly.
+fn nowMs() i64 {
+    var ts: Timespec = .{ .tv_sec = 0, .tv_nsec = 0 };
+    if (timespec_get(&ts, 1) == 0) return 0;
+    return @as(i64, ts.tv_sec) * 1000 + @divTrunc(@as(i64, ts.tv_nsec), 1_000_000);
+}
+
+extern fn _write(fd: c_int, buf: *const anyopaque, count: c_uint) c_int;
+extern fn write(fd: c_int, buf: *const anyopaque, count: usize) isize;
+extern fn _setmode(fd: c_int, mode: c_int) c_int;
+
+/// How the Windows CRT is switched to binary mode on a file descriptor.
+const win_binary_mode: c_int = 0x8000;
+
+/// The stream command's stdout is a byte channel, not text: without binary
+/// mode the CRLF translation would turn every 0x0A byte in a page, count or
+/// offset into 0x0D 0x0A.
+fn makeStdoutBinary() bool {
+    if (comptime builtin.os.tag == .windows) {
+        return _setmode(1, win_binary_mode) != -1;
+    }
+    return true;
+}
+
+/// Writes raw bytes to stdout. The stream command only ever writes to stdout;
+/// callers redirect it (`holotheca stream ... > page.bin`). Zig 0.17 routes
+/// file I/O through std.Io, so libc's write is used directly here.
+fn writeStdout(bytes: []const u8) bool {
+    if (bytes.len == 0) return true;
+    if (comptime builtin.os.tag == .windows) {
+        var written: usize = 0;
+        while (written < bytes.len) {
+            const chunk = @min(bytes.len - written, 1 << 20);
+            const n = _write(1, bytes.ptr + written, @intCast(chunk));
+            if (n <= 0) return false;
+            written += @intCast(n);
+        }
+        return true;
+    } else {
+        var written: usize = 0;
+        while (written < bytes.len) {
+            const n = write(1, bytes.ptr + written, bytes.len - written);
+            if (n <= 0) return false;
+            written += @intCast(n);
+        }
+        return true;
+    }
+}
+
+fn streamSink(ctx: ?*anyopaque, data: ?[*]const u8, len: usize, cursor: u64, more: c_int) callconv(.c) c_int {
+    _ = cursor;
+    const state: *StreamSink = @ptrCast(@alignCast(ctx.?));
+    state.blocks += 1;
+    if (state.first_block_ms < 0) {
+        state.first_block_ms = nowMs() - state.started_ms;
+    }
+    if (len == 0) {
+        if (!state.records) return 0;
+        // In records mode an empty block is only legal where the layout allows
+        // it: a v1 continuation block, never v1's first block and never v2
+        // (which always carries its 4-byte count). The decoder decides.
+        _ = state.decoder.feed(&[_]u8{}, more != 0) orelse {
+            state.failed = true;
+            return -1;
+        };
+        if (more == 0 and !state.decoder.finish()) {
+            state.failed = true;
+            return -1;
+        }
+        return 0;
+    }
+    if (data == null) {
+        state.failed = true;
+        return -1;
+    }
+    const bytes = data.?[0..len];
+    state.bytes += len;
+    if (!state.records) {
+        return if (writeStdout(bytes)) 0 else -1;
+    }
+    const payload = state.decoder.feed(bytes, more != 0) orelse {
+        state.failed = true;
+        return -1;
+    };
+    const rec: usize = if (state.v2) 20 else 12;
+    var offset: usize = 0;
+    var line: [96]u8 = undefined;
+    while (offset < payload.len) : (offset += rec) {
+        const page = readU32(payload[offset..][0..4]);
+        const text = if (state.v2)
+            std.fmt.bufPrint(&line, "{d}\t{d}\t{d}\n", .{
+                page,
+                readU64(payload[offset + 4 ..][0..8]),
+                readU64(payload[offset + 12 ..][0..8]),
+            }) catch return -1
+        else
+            std.fmt.bufPrint(&line, "{d}\t{d}\n", .{
+                page,
+                readU64(payload[offset + 4 ..][0..8]),
+            }) catch return -1;
+        if (!writeStdout(text)) return -1;
+    }
+    if (more == 0 and !state.decoder.finish()) {
+        state.failed = true;
+        return -1;
+    }
+    return 0;
+}
+
+fn isChunkedOp(op: []const u8) bool {
+    return std.mem.eql(u8, op, "get_page") or
+        std.mem.eql(u8, op, "search") or
+        std.mem.eql(u8, op, "search.v2");
+}
+
+/// `holotheca stream <plugin.dll> <unit-root> <json|@file>
+///  [--require <capability>] [--max-chunks <n>] [--records]`
+///
+/// Drives one chunked op to completion and writes the bytes to stdout
+/// (redirect to a file for big pages). `--records` decodes search records
+/// into text lines instead of writing the raw block layout. Exit codes: 0
+/// complete, 1 failed, 3 stopped early (max-chunks or a closed consumer).
+fn cmdStream(args: []const [:0]const u8) bool {
+    if (args.len < 5) {
+        usage();
+        return false;
+    }
+    const registry = holo_registry_new() orelse return false;
+    defer holo_registry_free(registry);
+    _ = holo_registry_set_unit_root(registry, args[3].ptr);
+    if (!load(registry, args[2])) return false;
+
+    var required: ?[:0]const u8 = null;
+    var records = false;
+    var max_chunks: usize = 0;
+    var option: usize = 5;
+    while (option < args.len) : (option += 1) {
+        if (std.mem.eql(u8, args[option], "--require")) {
+            if (option + 1 >= args.len) {
+                std.debug.print("stream: --require needs a capability\n", .{});
+                return false;
+            }
+            required = args[option + 1];
+            option += 1;
+        } else if (std.mem.eql(u8, args[option], "--max-chunks")) {
+            if (option + 1 >= args.len) {
+                std.debug.print("stream: --max-chunks needs a number\n", .{});
+                return false;
+            }
+            max_chunks = std.fmt.parseInt(usize, args[option + 1], 10) catch {
+                std.debug.print("stream: --max-chunks needs a number\n", .{});
+                return false;
+            };
+            option += 1;
+        } else if (std.mem.eql(u8, args[option], "--records")) {
+            records = true;
+        } else {
+            std.debug.print("stream: unknown option {s}\n", .{args[option]});
+            return false;
+        }
+    }
+    if (required != null) {
+        var probe_error: [1024]u8 = undefined;
+        if (holo_registry_probe(registry, 0, &probe_error, probe_error.len) != 0) {
+            std.debug.print("stream: probe failed: {s}\n", .{std.mem.sliceTo(&probe_error, 0)});
+            return false;
+        }
+    }
+
+    const allocator = std.heap.page_allocator;
+    var request_from_file: ?[]u8 = null;
+    defer if (request_from_file) |bytes| allocator.free(bytes);
+    const request_text: []const u8 = if (args[4].len > 0 and args[4][0] == '@') blk: {
+        const path = allocSentinel(allocator, args[4][1..]) orelse {
+            std.debug.print("stream: out of memory\n", .{});
+            return false;
+        };
+        defer allocator.free(path);
+        const bytes = readFileBytes(allocator, path) orelse {
+            std.debug.print("stream: cannot read request file {s}\n", .{args[4][1..]});
+            return false;
+        };
+        request_from_file = bytes;
+        break :blk bytes;
+    } else args[4];
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, request_text, .{}) catch {
+        std.debug.print("stream: request is not valid JSON\n", .{});
+        return false;
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) {
+        std.debug.print("stream: request is not an object\n", .{});
+        return false;
+    }
+    const op_value = parsed.value.object.get("op") orelse {
+        std.debug.print("stream: missing op\n", .{});
+        return false;
+    };
+    if (op_value != .string) {
+        std.debug.print("stream: op must be a string\n", .{});
+        return false;
+    }
+    const op = op_value.string;
+    if (!isChunkedOp(op)) {
+        std.debug.print("stream: op {s} is not chunked; use query\n", .{op});
+        return false;
+    }
+    var list: std.ArrayList(u8) = .empty;
+    defer list.deinit(allocator);
+    if (std.mem.eql(u8, op, "get_page")) {
+        const page_value = parsed.value.object.get("page") orelse {
+            std.debug.print("stream: missing page\n", .{});
+            return false;
+        };
+        if (page_value != .integer or page_value.integer < 0 or page_value.integer > 0xFFFFFFFF) {
+            std.debug.print("stream: page must be a u32\n", .{});
+            return false;
+        }
+        var buffer: [4]u8 = undefined;
+        putU32(&buffer, @intCast(page_value.integer));
+        list.appendSlice(allocator, &buffer) catch return false;
+    } else {
+        const needle_value = parsed.value.object.get("needle") orelse {
+            std.debug.print("stream: missing needle\n", .{});
+            return false;
+        };
+        if (needle_value != .string) {
+            std.debug.print("stream: needle must be a string\n", .{});
+            return false;
+        }
+        var length_bytes: [4]u8 = undefined;
+        putU32(&length_bytes, @intCast(needle_value.string.len));
+        list.appendSlice(allocator, &length_bytes) catch return false;
+        list.appendSlice(allocator, needle_value.string) catch return false;
+    }
+
+    var op_z: [64]u8 = undefined;
+    if (op.len >= op_z.len) return false;
+    @memcpy(op_z[0..op.len], op);
+    op_z[op.len] = 0;
+    const op_name: [:0]const u8 = op_z[0..op.len :0];
+
+    if (!makeStdoutBinary()) {
+        std.debug.print("stream: cannot switch stdout to binary mode\n", .{});
+        return false;
+    }
+    var sink = StreamSink{
+        .records = records,
+        .v2 = std.mem.eql(u8, op, "search.v2"),
+        .started_ms = nowMs(),
+        .decoder = .{ .v2 = std.mem.eql(u8, op, "search.v2") },
+    };
+    var stopped: c_int = 0;
+    var error_buf: [1024]u8 = undefined;
+    const rc = holo_registry_stream(
+        registry,
+        0,
+        op_name.ptr,
+        if (list.items.len == 0) null else list.items.ptr,
+        list.items.len,
+        streamSink,
+        &sink,
+        max_chunks,
+        &stopped,
+        &error_buf,
+        error_buf.len,
+    );
+    if (rc != 0) {
+        std.debug.print("stream failed ({d}): {s}\n", .{ rc, std.mem.sliceTo(&error_buf, 0) });
+        return false;
+    }
+    if (sink.failed) {
+        std.debug.print("stream failed: block is not a valid record frame\n", .{});
+        return false;
+    }
+    std.debug.print("stream: blocks={d} bytes={d} first_block_ms={d} {s}\n", .{
+        sink.blocks,
+        sink.bytes,
+        sink.first_block_ms,
+        if (stopped != 0) "stopped" else "complete",
+    });
+    if (stopped != 0) {
+        std.process.exit(3);
+    }
+    return true;
 }
 
 fn cmdInspect(args: []const [:0]const u8) bool {
@@ -3135,6 +3452,8 @@ pub fn main(init: std.process.Init) !void {
         cmdPlugins(items)
     else if (std.mem.eql(u8, command, "query"))
         cmdQuery(items)
+    else if (std.mem.eql(u8, command, "stream"))
+        cmdStream(items)
     else if (std.mem.eql(u8, command, "pubkey"))
         cmdPublicKey(items)
     else if (std.mem.eql(u8, command, "sign"))

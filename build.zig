@@ -11,11 +11,13 @@ pub fn build(b: *std.Build) void {
     const platform_dir = b.option([]const u8, "platform", "path to holotheca-platform") orelse "../holotheca-platform";
     const core_dir = b.option([]const u8, "core", "path to holotheca-core") orelse "../holotheca-core";
     const components_dir = b.option([]const u8, "components", "path to holotheca-components-base") orelse "../holotheca-components-base";
+    const sdk_dir = b.option([]const u8, "sdk", "path to holotheca-sdk") orelse "../holotheca-sdk";
 
     const spec_inc = b.path(b.pathJoin(&.{ spec_dir, "include" }));
     const platform_inc = b.path(b.pathJoin(&.{ platform_dir, "include" }));
     const core_inc = b.path(b.pathJoin(&.{ core_dir, "include" }));
     const components_inc = b.path(b.pathJoin(&.{ components_dir, "include" }));
+    const sdk_inc = b.path(b.pathJoin(&.{ sdk_dir, "include" }));
     const platform_root = b.path(platform_dir);
     const core_root = b.path(core_dir);
     const components_root = b.path(components_dir);
@@ -58,6 +60,27 @@ pub fn build(b: *std.Build) void {
 
     module.addObject(ed25519_obj);
 
+    // Shared byte-order primitives (SDK). This pulls in the translated
+    // contract for the *plugin* side only as types/static inline helpers; no
+    // plugin symbol is referenced, so plugins remain runtime-only.
+    const translate = b.addTranslateC(.{
+        .root_source_file = b.path(b.pathJoin(&.{ sdk_dir, "include/holotheca/sdk.h" })),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    translate.addIncludePath(sdk_inc);
+    translate.addIncludePath(spec_inc);
+    const holo_c = translate.createModule();
+    const sdk_module = b.createModule(.{
+        .root_source_file = b.path(b.pathJoin(&.{ sdk_dir, "src/holo_sdk.zig" })),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    sdk_module.addImport("holo_c", holo_c);
+    module.addImport("holo_sdk", sdk_module);
+
     const exe = b.addExecutable(.{
         .name = "holotheca",
         .root_module = module,
@@ -72,5 +95,17 @@ pub fn build(b: *std.Build) void {
     // Smoke test: the binary links and starts. End-to-end lives in holotheca-conformance.
     const smoke = b.addRunArtifact(exe);
     const test_step = b.step("test", "Smoke: binary starts and prints usage");
+
+    // The search record decoder is pure Zig and has its own frame tests
+    // (v1 multi-block totals, v2 per-block counts, malformed frames).
+    const record_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/records.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const run_record_tests = b.addRunArtifact(record_tests);
     test_step.dependOn(&smoke.step);
+    test_step.dependOn(&run_record_tests.step);
 }
