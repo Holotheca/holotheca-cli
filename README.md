@@ -204,6 +204,186 @@ An empty or missing `assertions` array prints
 `"note":"no assertions declared; L4 is not claimed"` — it does **not** mean L4
 passed. `level` still stops at L3.
 
+## Object commands (A05)
+
+`holotheca object <subcommand> ...` is the A05 object-command surface. It is a
+thin consumer of the pinned component C APIs (`object_refs.h`, `region_map.h`,
+`composition.h`, core plugin registry); it does not modify any upstream
+component and does not define a new A02/A04 storage format. Derivation records
+use the K1 product format `holo.derivation.v1` and source edges use A04's
+`derived_from` provenance edges.
+
+- **A03 region images**: `locate` opens a `holo.region-table.v1` table (file
+  mode or through an A02 registry), maps a search hit
+  (`page`/`line-offset`/`match-offset`/`match-len`, optional `--needle` or
+  `--needle-hex`) to a block-precision region and, for `--want region-image` /
+  `--want page-image`, returns the RGB888 bytes and digests. The response always
+  reports `outcome`/`error`/`reason`, both `region_image_state` and
+  `page_image_state` (with `*_error` and `*_reason`), and
+  `has_character_boxes:false`; finer tiers (`line`/`word`/`char`) and tables
+  that claim them are rejected. `map-register` registers a table's page and
+  region objects into an A02 registry through A03's
+  `holo_region_map_register_objects` (registration uses the online import view).
+  `repo_kind` is read from the table JSON as data (a pretty-printed, reordered
+  or otherwise non-compact table still classifies an external repo correctly);
+  an external repo defaults to `offline`, so its objects are unavailable (23
+  `EXTERNAL_REPO_OFFLINE`) until mounted or explicitly overridden. `--repo-kind
+  local|external` is an explicit semantic override (`--repo-status` overrides
+  the default status). The table is not registered as a single transaction
+  (A03 is atomic per object), so an interrupted `map-register` can leave some
+  objects; no A05 write relies on it.
+- **A04 compositions**: `comp-init`, `dep-put`, `comp-put`, `compose`,
+  `traverse` create a composition store and evaluate it against an A02
+  registry: ordered items, notes, duplicate reaches, read dependencies, missing
+  optional reads, offline items, cycles, budgets, and paged traversal.
+  `compose`/`traverse` additionally check every `enhanced-image` occurrence
+  they resolve against the same store: an incomplete derivation record/edge
+  state rejects the command with 60 instead of reporting the object as
+  readable.
+- **One K1 section 8 registration path (`holo.derivation.v1`)**: `import-image`
+  takes bytes from a user-supplied RGB888 file; `call-plugin` loads one plugin
+  DLL, probes it, and invokes one op once through `holo_registry_probe` +
+  `holo_registry_call_checked`. Both validate the same input version and then
+  run the same registration code:
+  - *Input verification*: `--src-table` and `--src-unit-root` are loaded by A03
+    and `holo_region_locate` validates the hit: `--src-page`,
+    `--src-line-offset` (a pages.tsv row head), `--src-match-offset`,
+    `--src-match-len` (inside the row's text column, on UTF-8 boundaries) and
+    the optional exact `--src-needle`/`--src-needle-hex`.
+    `--src-table-sha256` must equal the actual loaded table bytes;
+    `--src-text-sha256` must equal the A02 region text digest (which must agree
+    with A03's table digest); `--src-crop` bytes must be the registered
+    `region-image` content of the same pinned snapshot and its digest;
+    `--width`/`--height` must equal the mapped region rect. The three
+    `--src-*` offsets are required and never defaulted. `--src-repo`,
+    `--src-snapshot`, `--src-unit`, `--src-generation` default to the fixture
+    world (`repo-src`, `snap-0003`, `unit-docs`, `gen-0003`) and are
+    cross-checked against A02/A03. A failure is rejected before any mutation.
+  - *Record and object*: one A02 object `der-NNNN` (kind `operation`) with an
+    `enhanced-image` facet (default) and a `note` facet holding the canonical
+    `holo.derivation.v1` record: `format`, `id`, `output{object,facet,
+    content_sha256,width,height}`, `inputs[{ref,content_sha256}]` (three pinned
+    snapshot references: the `region-image` crop, the `ocr-text` region text,
+    and the matched bytes selected through a `utf8-bytes` selector
+    `[match_offset, match_offset+match_len)`), `operation{kind, name, model,
+    params}`, `actor`, `recorded_at`, `provenance_edge`, `provenance_edges` and
+    `registration_path`. `operation.kind` is `external_import` or
+    `plugin_single_call`; `operation.name` defaults to `external-import` /
+    the plugin op name (`--operation-name` overrides); `operation.model` is
+    `--model-name[@--model-version]` or explicit `null` (there is no
+    fixture-specific default model); `operation.params` is the original params
+    object: the caller's `--params` JSON verbatim under `caller_params`, plus
+    the verified source hit, the imported-file digest or the plugin identity /
+    capability / op / args layout and digests. `--params` accepts a JSON object
+    inline or a path to a JSON file (portable through PowerShell 5.1).
+    `--actor` sets `actor` (`--recorded-by` is accepted as an alias);
+    `--recorded-at` is `unspecified` when not given.
+  - *Source edges*: one A04 `derived_from` provenance edge per input
+    (`from` = output object + `enhanced-image`, `to` = the pinned input ref,
+    `operation_ref` = derivation id, `recorded_at`/`recorded_by`); edge ids are
+    deterministic `prov-<derivation id>-<n>`. `--comp-store` is required.
+  - *Atomicity*: one `holo_objref_register_object` call commits the object, both
+    facets and both blobs; then `holo_comp_put_provenance_edge` appends the
+    edges. On any in-process failure the CLI restores the exact
+    pre-registration bytes of `registry.json`, `blobs.chunk` and
+    `compositions.json` (only files that actually changed) and returns
+    non-zero; a failed registration leaves no object, record, edge or orphan
+    blob. **Cross-store crash window (disclosed):** A02 and A04 are separate
+    stores and A02 has no two-store transaction, so a process crash between
+    the A02 commit and the A04 edge writes can leave a record without its edges
+    (and an interrupted rollback can leave the reverse). Readers detect that
+    state and return `INCOMPLETE_DERIVATION_RECORD` (60); no open/read ever
+    auto-repairs or writes. Cross-store crash atomicity is not claimed.
+  - *Id namespace and ledger*: derivation ids and output objects share the
+    `der-NNNN` namespace. Auto allocation takes the first free id; a half-state
+    or a plain note occupying an id does not block the next registration. Only
+    objects whose note is a complete, verified `holo.derivation.v1` record
+    (record fields + output bytes/digest/dimensions + resolvable inputs +
+    matching edges) count in `ops`/`stats`. `--derivation-id der-NNNN` requests
+    an explicit id: the same id with the same output digest is idempotent
+    (nothing is written; the existing record and edges are preserved and
+    reported), the same id with a different output digest is rejected 61
+    `DERIVATION_CONFLICT`, and an existing object at that id that is incomplete
+    is reported 60/62/63.
+  - *K1 codes*: 60 `INCOMPLETE_DERIVATION_RECORD` (missing/truncated/malformed
+    record, unknown record field, output object/bytes/digest/dimension
+    mismatch, unresolvable input, missing/extra/mismatched source edge), 61
+    `DERIVATION_CONFLICT`, 62 `AUTO_TRIGGER_FORBIDDEN`, 63
+    `ORCHESTRATION_FORBIDDEN` (forbidden fields anywhere in a record), 64
+    `PLUGIN_NOT_INSTALLED` (an explicit `call-plugin` whose DLL cannot be
+    loaded; reading existing results never needs the plugin). Source-validation
+    failures are reported as CLI-level `SOURCE_INPUT_INVALID` with the A02/A03
+    cause in `error_detail`; a non-installed plugin is 64.
+- **Read-only provenance and completeness checks**:
+  - `show` of any `enhanced-image` object requires `--comp-store` and a
+    complete record/edge state; otherwise it returns 60 and writes neither
+    bytes nor `--out`. `show --facet note` returns the record bytes as text and
+    as a parsed `record` field when they are valid JSON.
+  - `provenance` (with `--comp-store`) returns the record, inputs, source
+    edges, blob counts and an A04 `provenance_trace`
+    (`readable`/`blocked`/`provenance_cycle`/edges). A plain note is the
+    CLI-level `NOT_OPERATION_RECORD` (error 0, outcome rejected, valid JSON,
+    non-zero exit); an enhanced-image object without a complete record is 60.
+  - `ops` (with `--comp-store`) lists only complete derivations, counts by
+    kind, reports `problems` (incomplete/forbidden/conflicting objects) and
+    `skipped` (plain notes or non-enhanced objects in the `der-` namespace),
+    and exits non-zero while `problems` is non-empty. `by_output` maps each
+    output digest to every derivation id that produced it (K1 section 8.3
+    reverse lookup; shared content keeps one blob but all records/edges stay
+    visible). `next_derivation` is the first free id.
+  - `stats` takes optional `--comp-store`: `operations` counts only complete
+    records and reports `incomplete`, `complete`, `edges_verified` and `next`
+    explicitly; without a store it cannot claim completeness. `comp_store`
+    reports A04 composition/dependency/edge counts.
+  - Reads never write, never load a plugin and never increment a count.
+- **Limits / fail-safe**: the CLI snapshots `registry.json`, `blobs.chunk` and
+  `compositions.json` before a registration to roll back in-process failures;
+  each snapshot is capped at 64 MiB. A registry whose `blobs.chunk` (or a
+  composition manifest) exceeds 64 MiB is rejected before any write (non-zero,
+  fail-safe) rather than registered without a rollback path. No concurrent
+  writer is coordinated: an external writer committing during a registration
+  could be overwritten by a rollback; A05 does not claim multi-writer safety.
+- **Cursor handling**: A04's `HCUR3` cursor is treated as untrusted input. The
+  CLI only continues a cursor that is the exact cursor its `--session` file
+  issued for the previous page; a valid cursor replayed from another session or
+  a later page is detected as a session mismatch and the traversal restarts
+  from the head. A `CURSOR_INVALID` from A04 (tampered cursor, wrong key,
+  changed store, keyless store) also restarts from the head; if the restarted
+  call cannot paginate (for example a keyless store) the command fails with
+  `CURSOR_INVALID` instead of omitting items. Pagination requires `--session`.
+  The session file is a local sidecar under the caller's control: a local key
+  holder who can also edit the session file is outside this protection (A04's
+  threat model trusts the store key holder).
+- **No automatic triggers**: no command starts a plugin, pipeline or content
+  production on open/read/reopen. A plugin runs only in an explicit
+  `call-plugin` (after input validation); `show`/`provenance`/`ops`/`stats`/
+  `locate`/`compose`/`traverse` work with the plugin DLL removed. A plugin call
+  is one `probe` + one op; reads and failed input validation never call it.
+- **Test-only half-state helper**: `register-file --note-file <path>` attaches
+  an extra `note` facet verbatim (not validated at registration). It exists so
+  the conformance suite and reviewers can construct the half-states and forged
+  records that `show`/`provenance`/`ops`/`compose` must reject; it is not a
+  product production path.
+
+Copyable example (from the workspace root; the fixture tree is the G01
+synthetic sample plus its derived region tables):
+
+```powershell
+$cli = 'G:\m45\A05\attempt-2\build\bin\holotheca.exe'
+$fx  = 'repos\holotheca-conformance\tests\fixtures\object-actions'
+$gen = "$fx\g01\local\repo-src\units\unit-docs-page-preserving\gen-0003"
+& $cli object locate --table "$fx\tables\page-preserving.json" --unit-root $gen `
+    --unit unit-docs --generation gen-0003 --page 7 --line-offset 520 `
+    --match-offset 561 --match-len 6 --needle-hex e79686e59f9f `
+    --want region-image --crop-out crop.rgb
+```
+
+The full subcommand list is printed by `holotheca object help`. Behavioural
+coverage (A03 states, A04 composition/pagination/cycles/deep chains, the two
+production paths, derivation records/edges/60/61/62/63/64, failure atomicity,
+plugin uninstall and call-count stability) lives in
+`repos/holotheca-conformance/tests/object-actions.ps1`.
+
 ## Common errors
 
 Messages are printed verbatim by the current build; each one names the thing that

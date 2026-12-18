@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const recmod = @import("records.zig");
+const object_actions = @import("object_actions.zig");
 // The CLI shares the SDK's byte-order primitives with the plugins, so the
 // argument encoding and the result decoding cannot drift. Nothing from the
 // plugin ABI is linked: plugins stay runtime-loaded through the core C API.
@@ -241,6 +242,8 @@ fn usage() void {
         \\  holotheca sql <store-dir> [--units <dir>] "SELECT ... FROM nodes|<table> ..."
         \\  holotheca align <haystack-file> <needle> [--min <bp>]
         \\  holotheca verify-sig <public-key-hex> <file>
+        \\  holotheca object <subcommand> ...   (A05 region image, composition, import, single plugin call)
+        \\  holotheca object help               (full A05 object command surface)
         \\  global: --public-key <hex> | --publishers <file>  --allow-unsigned (lock loading)
         \\
     , .{});
@@ -3492,6 +3495,8 @@ pub fn main(init: std.process.Init) !void {
         cmdSignHex(items)
     else if (std.mem.eql(u8, command, "verify-sig"))
         cmdVerifySig(items)
+    else if (std.mem.eql(u8, command, "object"))
+        object_actions.run(items, init.io)
     else blk: {
         usage();
         break :blk false;
