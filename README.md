@@ -369,7 +369,7 @@ Copyable example (from the workspace root; the fixture tree is the G01
 synthetic sample plus its derived region tables):
 
 ```powershell
-$cli = 'G:\m45\A05\attempt-2\build\bin\holotheca.exe'
+$cli = '.\.work\build\holotheca.exe'
 $fx  = 'repos\holotheca-conformance\tests\fixtures\object-actions'
 $gen = "$fx\g01\local\repo-src\units\unit-docs-page-preserving\gen-0003"
 & $cli object locate --table "$fx\tables\page-preserving.json" --unit-root $gen `
@@ -410,8 +410,137 @@ failed rather than a generic code.
 - JSON results go to **stdout**; diagnostics (`unit ... bound`, `loaded N plugins`)
   go to **stderr**.
 - Exit code `0` means success, non-zero means failure. There is no finer code
-  contract yet.
+  contract yet (except the WP02 `volume` commands below).
+
+## Volume sets (WP02)
+
+`holotheca volume ...` creates and maintains content-addressed volume sets
+(`volume-set.json` + `volumes/vol-NNNN.json` + `volumes/vol-NNNN.part-NNNN.chunk`
++ `index/text-index.gNNNN.json`). Object identity and references are the
+SHA-256 of the logical bytes, never a volume number, so repacking or changing
+capacity keeps identity and references stable. The format is specified in
+`holotheca-spec/docs/volume-set-v1.md`.
+
+```
+holotheca volume pack    <set-dir> <spec.json> [--set-id id] [--strategy capacity|purpose|object-set]
+                          [--capacity bytes] [--block-limit bytes] [--codec 0|1] [--space-budget bytes] [--kill-at stage]
+holotheca volume append  <set-dir> <spec.json> [same overrides]
+holotheca volume status  <set-dir>
+holotheca volume verify  <set-dir> [--deep]
+holotheca volume read    <set-dir> <object-id-or-name> [--out file] [--check-deps]
+holotheca volume search  <set-dir> <needle>
+holotheca volume repack  <set-dir> [--strategy ...] [--capacity ...] [--block-limit ...] [--codec 0|1]
+                          [--space-budget bytes] [--kill-at lock|after-volume-1|after-volumes|before-swap|after-swap]
+holotheca volume reclaim <set-dir>
+holotheca volume help
+```
+
+`spec.json` for `pack`/`append`:
+
+```json
+{"set_id":"demo","strategy":"purpose","capacity":4096,"block_limit":256,"codec":0,
+ "objects":[{"name":"texts/a.txt","purpose":"text","kind":"text","file":"a.txt"},
+            {"name":"notes/n.txt","purpose":"notes","kind":"collation","text":"inline",
+             "deps":["<64-hex content id>"]}]}
+```
+
+`file` is relative to the spec file's directory; `text` is inline UTF-8. `deps`
+are content ids; a dependency in an offline volume refuses the append.
+`--codec 0` (the default) keeps old readers able to verify/cat codec 0 volumes;
+`--codec 1` writes zstd frames. `volume read --check-deps` also requires the
+transitive dependency closure to be available. `repack` keeps the old
+generation in `retired[]` and on disk until an explicit `reclaim`; `reclaim`
+removes the retired volumes, every unreferenced staged file under `volumes/`
+(enumerated from the directory, not from `next_volume`), unreferenced index
+snapshots (only names matching `text-index.g<at least 4 digits>.json` that are
+not the pinned `index.path`; the pinned snapshot and non-matching files such as
+`keepme.txt` or `text-index.g001.json` are kept) and a stale
+`volume-set.json.tmp`. `reclaim` does **not** change the
+catalog `generation` or the pinned index, so the index generation keeps
+matching the catalog. `kind` `text`/`collation` objects must be valid UTF-8;
+a non-UTF-8 text object is refused at plan/pack/append/repack time with exit 11
+(`EINVAL`), while binary kinds are unrestricted. Names merged by an alias
+append live only in the catalog (`objects[].names`); immutable older volume
+manifests are not rewritten and only list the names they were written with.
+
+Volume exit codes: `0` success; `2` usage; otherwise `10 + HOLO_VOLUME_*`
+(`12` not found, `14` offline, `15` corrupt, `16` untrusted, `17` incomplete
+search coverage, `18` locked, `19` no space, `20` oversize, `22` read-only /
+conflict). `status` returns 0 for `ok`/`empty`/`offline` (the JSON `status`
+field carries the classification) and non-zero for `corrupt`/`untrusted`/
+not-found. A missing catalog is exit 12 with no JSON stdout; a valid empty set
+is exit 0 with `"status":"empty"` and is distinct from an error.
+
+`--kill-at` is a test hook: the process terminates abruptly with exit code 86
+at the named stage (used by `holotheca-conformance/tests/volume-repack.ps1`).
+`--space-budget` refuses a repack/append before writing anything when the
+estimated size exceeds the budget.
 
 ## License
 
 Apache-2.0.
+
+
+## WP03: history and shared pool commands
+
+`holotheca history ...` and `holotheca pool ...` are thin forwards to the C
+dispatchers in `holo/history.h` / `holo/pool.h` (same implementation the C
+tests use). Exit codes: 0 ok, 2 usage, otherwise `10 + code` (22 not found,
+23 invalid, 24 offline, 25 corrupt, 26 uncertain, 28 locked, 32 conflict,
+33 trimmed, 34 unavailable). Run `holotheca history help` / `holotheca pool help`.
+
+```
+holotheca history init <repo> [--mode full|light|none] [--light-keep N] [--light-partial N] [--repo-id ID]
+holotheca history commit <repo> <source-dir> --message MSG [--pool POOL] [--share a,b] [--kill-at after_pool_ref]
+holotheca history log|status <repo>        history show|verify <repo> [<commit>] [--deep]
+holotheca history read <repo> <path> [--commit <id>]
+holotheca history restore|rollback <repo> <commit>   history retain|unretain <repo> <commit>
+holotheca history policy <repo> [--mode ...] [--light-keep N] [--light-partial N] [--confirm]
+holotheca history gc <repo> [--confirm]
+holotheca history hold <repo> [<commit>] [--seconds N] [--read <path>]
+holotheca pool init|status <pool>
+holotheca pool reclaim <pool> [--confirm] [--pause-ms N]
+```
+
+Preview without `--confirm` is read-only and is not a deletion authorization;
+`--confirm` always takes the writer lock(s) and re-evaluates/deep-verifies.
+`--out FILE` is implemented for `history read` (raw bytes to the file). Path
+arguments are compared after normalising slash spelling. In `none` mode
+`history rollback` exits 32 and old commits exit 22. Enumeration caps
+(>128 commits/>256 retain markers or leases/>512 source dir entries/closure
+>4096/refs >128/members >32/blobs >512) fail or refuse with zero deletion when
+unsafe; see the spec docs. Stale differing-tree refs after a kill require manual
+repair (conservative `pool_ref_mismatch`, no auto-repair).
+See `holotheca-spec/docs/history-v1.md`, `shared-pool-v1.md` and ADR-0019/0020.
+
+
+## WP04: current-snapshot release (D19)
+
+`holotheca release ...` exports the pinned current snapshot of a history
+repository (full / light / none modes) as a fresh self-contained volume set
+plus `release.json`. It never trims or re-policies the source repository, and
+never overwrites an existing release directory (choose a new path).
+
+```
+holotheca release plan <repo> [--edition standalone|reference]
+holotheca release export <repo> <new-dest> --edition standalone|reference --name NAME --version VER
+       [--strategy capacity|purpose|object-set] [--capacity N] [--block-limit N]
+       [--codec 0|1] [--space-budget N] [--pause-ms N --ready-file FILE]
+holotheca release verify <release-dir> [--deep]
+holotheca release read <release-dir> <path-or-blob> [--out FILE]
+holotheca release search <release-dir> <needle>
+```
+
+`standalone` copies every pinned entry (including shared-pool blobs read via the
+history reader); any missing entry refuses export with exit 17 and publishes
+nothing. `reference` copies only repository-local entries and keeps pool entries
+as explicit external references; it reports `complete:false`/`standalone:false`
+whenever anything is not included, and read/search name the missing pins.
+Exit codes: 0 ok; 2 usage; otherwise `10 + code` (11 invalid, 12 not found,
+13 format, 14 offline, 15 corrupt, 16 untrusted, 17 incomplete, 18 locked,
+19 no space, 20 oversize, 21 conflict, 22 readonly, 23 exists, 24 io).
+Export is staged in `<dest>.staging-<pid>` and published by one directory
+rename only after a deep self-verification; the release manifest always carries
+the warning that history embedded inside user files cannot be removed by a
+repository export. See `holotheca-spec/docs/release-v1.md` and
+`schema/release-v1.json`.

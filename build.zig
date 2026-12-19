@@ -4,6 +4,26 @@ const std = @import("std");
 // 插件始终是运行时加载，不参与链接。
 // 依赖路径可用 -Dspec / -Dplatform / -Dcore 覆盖。
 // 自测：zig build；端到端用 zig build run -- demo <unit> <paged.dll> <text.dll>。
+// Vendored zstd 1.5.6 (components-base/vendor/zstd): set.c codec 1 and the
+// volume reader (volume.c) need decompression inside the CLI binary.
+const zstd_files = &.{
+    "vendor/zstd/lib/common/debug.c", "vendor/zstd/lib/common/entropy_common.c",
+    "vendor/zstd/lib/common/error_private.c", "vendor/zstd/lib/common/fse_decompress.c",
+    "vendor/zstd/lib/common/pool.c", "vendor/zstd/lib/common/threading.c",
+    "vendor/zstd/lib/common/xxhash.c", "vendor/zstd/lib/common/zstd_common.c",
+    "vendor/zstd/lib/compress/fse_compress.c", "vendor/zstd/lib/compress/hist.c",
+    "vendor/zstd/lib/compress/huf_compress.c", "vendor/zstd/lib/compress/zstd_compress.c",
+    "vendor/zstd/lib/compress/zstd_compress_literals.c",
+    "vendor/zstd/lib/compress/zstd_compress_sequences.c",
+    "vendor/zstd/lib/compress/zstd_compress_superblock.c",
+    "vendor/zstd/lib/compress/zstd_double_fast.c", "vendor/zstd/lib/compress/zstd_fast.c",
+    "vendor/zstd/lib/compress/zstd_lazy.c", "vendor/zstd/lib/compress/zstd_ldm.c",
+    "vendor/zstd/lib/compress/zstd_opt.c", "vendor/zstd/lib/compress/zstdmt_compress.c",
+    "vendor/zstd/lib/decompress/huf_decompress.c", "vendor/zstd/lib/decompress/zstd_ddict.c",
+    "vendor/zstd/lib/decompress/zstd_decompress.c",
+    "vendor/zstd/lib/decompress/zstd_decompress_block.c",
+};
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -42,6 +62,8 @@ pub fn build(b: *std.Build) void {
     module.addIncludePath(platform_inc);
     module.addIncludePath(core_inc);
     module.addIncludePath(components_inc);
+    module.addIncludePath(b.path(b.pathJoin(&.{ components_dir, "vendor/zstd/lib" })));
+    module.addIncludePath(b.path(b.pathJoin(&.{ components_dir, "vendor/zstd/lib/common" })));
     module.addCSourceFiles(.{
         .root = platform_root,
         .files = &.{"src/platform.c"},
@@ -54,10 +76,15 @@ pub fn build(b: *std.Build) void {
     });
     module.addCSourceFiles(.{
         .root = components_root,
-        .files = &.{ "src/json.c", "src/sha256.c", "src/zip.c", "src/sig.c", "src/set.c", "src/table.c", "src/io.c", "src/store.c", "src/sql.c", "src/align.c", "src/object_refs.c", "src/region_map.c", "src/composition.c" },
+        .files = &.{ "src/json.c", "src/sha256.c", "src/zip.c", "src/sig.c", "src/set.c", "src/table.c", "src/io.c", "src/store.c", "src/sql.c", "src/align.c", "src/object_refs.c", "src/region_map.c", "src/composition.c", "src/volume.c", "src/history.c", "src/pool.c", "src/release.c", "src/index_codec.c", "src/index_reader.c", "src/index_merge.c" },
         .flags = &.{ "-fno-sanitize=all", "-std=c99" },
     });
 
+    module.addCSourceFiles(.{
+        .root = components_root,
+        .files = zstd_files,
+        .flags = &.{ "-fno-sanitize=all", "-std=c99" },
+    });
     module.addObject(ed25519_obj);
 
     // Shared byte-order primitives (SDK). This pulls in the translated

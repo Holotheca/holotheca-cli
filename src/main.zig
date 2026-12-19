@@ -4,6 +4,9 @@
 const std = @import("std");
 const recmod = @import("records.zig");
 const object_actions = @import("object_actions.zig");
+const volume_commands = @import("volume_commands.zig");
+const history_commands = @import("history_commands.zig");
+const release_commands = @import("release_commands.zig");
 // The CLI shares the SDK's byte-order primitives with the plugins, so the
 // argument encoding and the result decoding cannot drift. Nothing from the
 // plugin ABI is linked: plugins stay runtime-loaded through the core C API.
@@ -244,6 +247,8 @@ fn usage() void {
         \\  holotheca verify-sig <public-key-hex> <file>
         \\  holotheca object <subcommand> ...   (A05 region image, composition, import, single plugin call)
         \\  holotheca object help               (full A05 object command surface)
+        \\  holotheca volume <subcommand> ...   (WP02 create/append/status/verify/read/search/repack/reclaim)
+        \\  holotheca volume help               (full WP02 volume command surface)
         \\  global: --public-key <hex> | --publishers <file>  --allow-unsigned (lock loading)
         \\
     , .{});
@@ -568,7 +573,13 @@ fn flushChunk(
         for (entries.items, 0..) |entry, k| {
             const hash = std.mem.sliceTo(&entry_hashes.items[k], 0);
             const blob = BlobRef{ .chunk = chunk_index.*, .offset = offsets.items[k], .length = entry.len };
-            blobs.put(hash, blob) catch return false;
+            // The key must outlive this flush: entry_hashes is local and its
+            // buffer is freed at the end of this function. A slice key here
+            // used to dangle, so `blobs.contains(hash)` in a later chunk read
+            // freed memory and cross-chunk duplicates were stored twice (and
+            // the manifest got a duplicate JSON key). Copy the key once.
+            const key = allocator.dupe(u8, hash) catch return false;
+            blobs.put(key, blob) catch return false;
             if (!appendBlobJson(allocator, blobs_json, first_blob, hash, blob)) return false;
         }
         chunk_index.* += 1;
@@ -780,6 +791,713 @@ fn cmdStoreStat(items: [][:0]const u8) bool {
     return true;
 }
 
+// ---- WP05/E06: `holotheca index ...` command surface over holo/index.h ----
+const HoloIndexBuildOptionsZ = extern struct {
+    field: ?[*:0]const u8,
+    model: ?[*:0]const u8,
+    model_version: c_int,
+    mapping: ?[*:0]const u8,
+    name: ?[*:0]const u8,
+    activate: c_int,
+    slice_postings: c_ulonglong,
+    fanin: c_uint,
+    target_segments: c_uint,
+    deep_verify: c_int,
+};
+const HoloIndexBuildStatsZ = extern struct {
+    doc_count: c_ulonglong,
+    postings: c_ulonglong,
+    tokens: c_ulonglong,
+    index_bytes: c_ulonglong,
+    temp_peak_bytes: c_ulonglong,
+    raw_slices: c_ulonglong,
+    merge_passes: c_uint,
+    final_segments: c_uint,
+    elapsed_seconds: f64,
+    merge_seconds: f64,
+    generation: [32]u8,
+    identity_sha256: [65]u8,
+};
+const HoloIndexBindingZ = extern struct {
+    name: [33]u8,
+    field: [256]u8,
+    model: [64]u8,
+    model_version: c_int,
+    mapping: [64]u8,
+    format: [32]u8,
+    version: c_int,
+    tokenizer: c_int,
+    algorithm: [32]u8,
+    definition_id: [65]u8,
+    identity_sha256: [65]u8,
+};
+extern fn holo_index_open(store_dir: [*:0]const u8, mount: ?[*:0]const u8, status: *c_int, reason: [*]u8, reason_len: usize) ?*anyopaque;
+extern fn holo_index_close(index: ?*anyopaque) void;
+extern fn holo_index_doc_count(index: ?*anyopaque) usize;
+extern fn holo_index_query(index: ?*anyopaque, query: [*:0]const u8, mode: c_int, gap: usize, out: ?[*]usize, offsets: ?[*]usize, scores: ?[*]f64, cap: usize, status: *c_int, reason: [*]u8, reason_len: usize) usize;
+extern fn holo_index_build(store: [*:0]const u8, opts: ?*const HoloIndexBuildOptionsZ, stats: ?*HoloIndexBuildStatsZ, error_out: [*]u8, error_len: usize) c_int;
+extern fn holo_index_mount(store: [*:0]const u8, from_dir: [*:0]const u8, expect: ?*const HoloIndexBindingZ, name: [*:0]const u8, activate: c_int, mounted: ?*HoloIndexBindingZ, error_out: [*]u8, error_len: usize) c_int;
+extern fn holo_index_unmount(store: [*:0]const u8, name: [*:0]const u8, error_out: [*]u8, error_len: usize) c_int;
+extern fn holo_index_activate(store: [*:0]const u8, name: [*:0]const u8, error_out: [*]u8, error_len: usize) c_int;
+extern fn holo_index_rollback(store: [*:0]const u8, name: ?[*:0]const u8, error_out: [*]u8, error_len: usize) c_int;
+extern fn holo_index_verify(store: [*:0]const u8, mount: ?[*:0]const u8, deep: c_int, report: [*]u8, report_len: usize, error_out: [*]u8, error_len: usize) c_int;
+extern fn holo_index_status_json(store: [*:0]const u8, out: [*]u8, out_cap: usize, error_out: [*]u8, error_len: usize) c_int;
+extern fn holo_index_monotonic_seconds() f64;
+extern fn holo_index_process_peak_rss_bytes() c_ulonglong;
+extern fn holo_store_set_text_backend(store: ?*anyopaque, backend: c_int) c_int;
+extern fn holo_store_index_v1_state_name(store: ?*anyopaque) [*:0]const u8;
+extern fn holo_store_index_v1_reason(store: ?*anyopaque) [*:0]const u8;
+extern fn holo_store_last_query_reason(store: ?*anyopaque) [*:0]const u8;
+extern fn holo_store_last_query_status(store: ?*anyopaque) c_int;
+
+fn appendJsonFull(out: *std.ArrayList(u8), allocator: std.mem.Allocator, text: []const u8) !void {
+    const hex = "0123456789abcdef";
+    try out.append(allocator, '"');
+    for (text) |c| {
+        switch (c) {
+            '"' => try out.appendSlice(allocator, "\\\""),
+            '\\' => try out.appendSlice(allocator, "\\\\"),
+            '\n' => try out.appendSlice(allocator, "\\n"),
+            '\r' => try out.appendSlice(allocator, "\\r"),
+            '\t' => try out.appendSlice(allocator, "\\t"),
+            8 => try out.appendSlice(allocator, "\\b"),
+            12 => try out.appendSlice(allocator, "\\f"),
+            else => {
+                if (c < 0x20) {
+                    var esc = [_]u8{ '\\', 'u', '0', '0', hex[c >> 4], hex[c & 0x0f] };
+                    try out.appendSlice(allocator, &esc);
+                } else {
+                    try out.append(allocator, c);
+                }
+            },
+        }
+    }
+    try out.append(allocator, '"');
+}
+
+fn backendFromName(name: []const u8) ?c_int {
+    if (std.mem.eql(u8, name, "auto")) return 0;
+    if (std.mem.eql(u8, name, "scan")) return 1;
+    if (std.mem.eql(u8, name, "legacy")) return 2;
+    if (std.mem.eql(u8, name, "v1")) return 3;
+    return null;
+}
+
+fn backendName(backend: c_int) []const u8 {
+    return switch (backend) {
+        1 => "scan",
+        2 => "legacy",
+        3 => "v1",
+        else => "auto",
+    };
+}
+
+fn parseU64Flag(text: []const u8) ?u64 {
+    return std.fmt.parseInt(u64, text, 10) catch null;
+}
+
+fn indexUsage() void {
+    std.debug.print(
+        \\holotheca index <subcommand> ...
+        \\  index build <store-dir> [field] [--model M] [--model-version N] [--mapping S]
+        \\        [--name N] [--no-activate] [--slice-postings N] [--fanin N]
+        \\        [--target-segments N] [--deep-verify]
+        \\  index mount <store-dir> --from <index-instance-dir> [--name N] [--field F]
+        \\        [--model M] [--model-version N] [--mapping S] [--no-activate]
+        \\  index unmount <store-dir> <name>
+        \\  index activate <store-dir> <name>
+        \\  index rollback <store-dir> [name]
+        \\  index status <store-dir>
+        \\  index verify <store-dir> [--mount NAME] [--deep]
+        \\  index query <store-dir> <query> [--mode and|phrase|near|score] [--gap N]
+        \\        [--source auto|scan|legacy|v1] [--repeat N]
+        \\
+        \\`build` writes a new generation under <store>/index/textv1 with slice-local
+        \\dictionaries, merges when needed, verifies the staged files, then publishes
+        \\mounts.json atomically; the previous generation stays available. `mount`
+        \\binds an index instance to its field/model/version/mapping identity and
+        \\rejects mismatches; `query` runs MATCH (`and`), PHRASE, NEAR, or the
+        \\scored-AND reference (`score`) and reports hits, offsets, scores, source
+        \\and degraded state. HOLO_INDEX_FAIL=space|cancel|verify|swap exercises the
+        \\documented failure hooks for E04 tests.
+        \\
+    , .{});
+}
+
+fn cmdIndex(items: [][:0]const u8) bool {
+    if (items.len < 3) {
+        indexUsage();
+        return false;
+    }
+    const allocator = std.heap.page_allocator;
+    const sub = items[2];
+    var error_buf: [2048]u8 = undefined;
+    if (std.mem.eql(u8, sub, "help") or std.mem.eql(u8, sub, "--help")) {
+        indexUsage();
+        return true;
+    }
+    if (std.mem.eql(u8, sub, "build")) {
+        if (items.len < 4) {
+            indexUsage();
+            return false;
+        }
+        const store = allocSentinel(allocator, items[3]) orelse return false;
+        defer allocator.free(store);
+        var field: ?[:0]u8 = null;
+        defer if (field) |f| allocator.free(f);
+        var model: ?[:0]u8 = null;
+        defer if (model) |m| allocator.free(m);
+        var mapping: ?[:0]u8 = null;
+        defer if (mapping) |m| allocator.free(m);
+        var name: ?[:0]u8 = null;
+        defer if (name) |m| allocator.free(m);
+        var opts = HoloIndexBuildOptionsZ{
+            .field = null,
+            .model = null,
+            .model_version = 0,
+            .mapping = null,
+            .name = null,
+            .activate = 1,
+            .slice_postings = 0,
+            .fanin = 0,
+            .target_segments = 0,
+            .deep_verify = 0,
+        };
+        var at: usize = 4;
+        while (at < items.len) : (at += 1) {
+            const arg = items[at];
+            if (std.mem.eql(u8, arg, "--no-activate")) {
+                opts.activate = 0;
+            } else if (std.mem.eql(u8, arg, "--deep-verify")) {
+                opts.deep_verify = 1;
+            } else if (std.mem.eql(u8, arg, "--model") or std.mem.eql(u8, arg, "--mapping") or
+                std.mem.eql(u8, arg, "--name") or std.mem.eql(u8, arg, "--model-version") or
+                std.mem.eql(u8, arg, "--slice-postings") or std.mem.eql(u8, arg, "--fanin") or
+                std.mem.eql(u8, arg, "--target-segments"))
+            {
+                if (at + 1 >= items.len) {
+                    std.debug.print("index build: {s} needs a value\n", .{arg});
+                    return false;
+                }
+                const value = items[at + 1];
+                at += 1;
+                if (std.mem.eql(u8, arg, "--model")) {
+                    if (model) |m| allocator.free(m);
+                    model = allocSentinel(allocator, value) orelse return false;
+                } else if (std.mem.eql(u8, arg, "--mapping")) {
+                    if (mapping) |m| allocator.free(m);
+                    mapping = allocSentinel(allocator, value) orelse return false;
+                } else if (std.mem.eql(u8, arg, "--name")) {
+                    if (name) |m| allocator.free(m);
+                    name = allocSentinel(allocator, value) orelse return false;
+                } else {
+                    const parsed = parseU64Flag(value) orelse {
+                        std.debug.print("index build: {s} expects a non-negative integer\n", .{arg});
+                        return false;
+                    };
+                    if (std.mem.eql(u8, arg, "--model-version")) {
+                        opts.model_version = @intCast(parsed);
+                    } else if (std.mem.eql(u8, arg, "--slice-postings")) {
+                        opts.slice_postings = parsed;
+                    } else if (std.mem.eql(u8, arg, "--fanin")) {
+                        opts.fanin = @intCast(parsed);
+                    } else {
+                        opts.target_segments = @intCast(parsed);
+                    }
+                }
+            } else if (arg.len > 0 and arg[0] == '-') {
+                std.debug.print("index build: unknown option {s}\n", .{arg});
+                return false;
+            } else if (field == null) {
+                field = allocSentinel(allocator, arg) orelse return false;
+            } else {
+                std.debug.print("index build: unexpected argument {s}\n", .{arg});
+                return false;
+            }
+        }
+        if (field) |f| opts.field = f.ptr;
+        if (model) |m| opts.model = m.ptr;
+        if (mapping) |m| opts.mapping = m.ptr;
+        if (name) |m| opts.name = m.ptr;
+        var stats: HoloIndexBuildStatsZ = undefined;
+        @memset(std.mem.asBytes(&stats), 0);
+        error_buf[0] = 0;
+        if (holo_index_build(store.ptr, &opts, &stats, &error_buf, error_buf.len) != 0) {
+            std.debug.print("index build: {s}\n", .{std.mem.sliceTo(&error_buf, 0)});
+            return false;
+        }
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(allocator);
+        const generation = std.mem.sliceTo(&stats.generation, 0);
+        const identity = std.mem.sliceTo(&stats.identity_sha256, 0);
+        out.print(allocator,
+            "{{\"built\":true,\"generation\":\"{s}\",\"identity_sha256\":\"{s}\",\"doc_count\":{d},\"postings\":{d},\"tokens\":{d},\"segments\":{d},\"raw_slices\":{d},\"merge_passes\":{d},\"index_bytes\":{d},\"temp_peak_bytes\":{d},\"elapsed_seconds\":{d:.6},\"merge_seconds\":{d:.6}}}\n",
+            .{ generation, identity, stats.doc_count, stats.postings, stats.tokens, stats.final_segments, stats.raw_slices, stats.merge_passes, stats.index_bytes, stats.temp_peak_bytes, stats.elapsed_seconds, stats.merge_seconds }) catch return false;
+        emitRaw(out.items);
+        return true;
+    }
+    if (std.mem.eql(u8, sub, "mount")) {
+        if (items.len < 5) {
+            indexUsage();
+            return false;
+        }
+        const store = allocSentinel(allocator, items[3]) orelse return false;
+        defer allocator.free(store);
+        var from: ?[:0]u8 = null;
+        defer if (from) |f| allocator.free(f);
+        var name: ?[:0]u8 = null;
+        defer if (name) |m| allocator.free(m);
+        var field: ?[:0]u8 = null;
+        defer if (field) |m| allocator.free(m);
+        var model: ?[:0]u8 = null;
+        defer if (model) |m| allocator.free(m);
+        var mapping: ?[:0]u8 = null;
+        defer if (mapping) |m| allocator.free(m);
+        var expect: HoloIndexBindingZ = undefined;
+        @memset(std.mem.asBytes(&expect), 0);
+        var has_expect = false;
+        var activate: c_int = 1;
+        var at: usize = 4;
+        while (at < items.len) : (at += 1) {
+            const arg = items[at];
+            if (std.mem.eql(u8, arg, "--from")) {
+                if (at + 1 >= items.len) {
+                    std.debug.print("index mount: --from needs a directory\n", .{});
+                    return false;
+                }
+                if (from) |f| allocator.free(f);
+                from = allocSentinel(allocator, items[at + 1]) orelse return false;
+                at += 1;
+            } else if (std.mem.eql(u8, arg, "--name")) {
+                if (at + 1 >= items.len) {
+                    std.debug.print("index mount: --name needs a value\n", .{});
+                    return false;
+                }
+                if (name) |m| allocator.free(m);
+                name = allocSentinel(allocator, items[at + 1]) orelse return false;
+                at += 1;
+            } else if (std.mem.eql(u8, arg, "--field")) {
+                if (at + 1 >= items.len) {
+                    std.debug.print("index mount: --field needs a value\n", .{});
+                    return false;
+                }
+                if (field) |m| allocator.free(m);
+                field = allocSentinel(allocator, items[at + 1]) orelse return false;
+                at += 1;
+            } else if (std.mem.eql(u8, arg, "--model")) {
+                if (at + 1 >= items.len) {
+                    std.debug.print("index mount: --model needs a value\n", .{});
+                    return false;
+                }
+                if (model) |m| allocator.free(m);
+                model = allocSentinel(allocator, items[at + 1]) orelse return false;
+                at += 1;
+            } else if (std.mem.eql(u8, arg, "--mapping")) {
+                if (at + 1 >= items.len) {
+                    std.debug.print("index mount: --mapping needs a value\n", .{});
+                    return false;
+                }
+                if (mapping) |m| allocator.free(m);
+                mapping = allocSentinel(allocator, items[at + 1]) orelse return false;
+                at += 1;
+            } else if (std.mem.eql(u8, arg, "--model-version")) {
+                if (at + 1 >= items.len) {
+                    std.debug.print("index mount: --model-version needs a value\n", .{});
+                    return false;
+                }
+                const parsed = parseU64Flag(items[at + 1]) orelse {
+                    std.debug.print("index mount: --model-version expects an integer\n", .{});
+                    return false;
+                };
+                expect.model_version = @intCast(parsed);
+                has_expect = true;
+                at += 1;
+            } else if (std.mem.eql(u8, arg, "--no-activate")) {
+                activate = 0;
+            } else {
+                std.debug.print("index mount: unexpected argument {s}\n", .{arg});
+                return false;
+            }
+        }
+        if (from == null) {
+            std.debug.print("index mount: --from <index-instance-dir> is required\n", .{});
+            return false;
+        }
+        const mount_name = name orelse (allocSentinel(allocator, "default") orelse return false);
+        defer if (name == null) allocator.free(mount_name);
+        if (field) |m| {
+            _ = std.fmt.bufPrint(&expect.field, "{s}", .{m}) catch return false;
+            has_expect = true;
+        }
+        if (model) |m| {
+            _ = std.fmt.bufPrint(&expect.model, "{s}", .{m}) catch return false;
+            has_expect = true;
+        }
+        if (mapping) |m| {
+            _ = std.fmt.bufPrint(&expect.mapping, "{s}", .{m}) catch return false;
+            has_expect = true;
+        }
+        var mounted: HoloIndexBindingZ = undefined;
+        @memset(std.mem.asBytes(&mounted), 0);
+        error_buf[0] = 0;
+        if (holo_index_mount(store.ptr, from.?.ptr, if (has_expect) &expect else null, mount_name.ptr, activate, &mounted, &error_buf, error_buf.len) != 0) {
+            std.debug.print("index mount: {s}\n", .{std.mem.sliceTo(&error_buf, 0)});
+            return false;
+        }
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(allocator);
+        out.appendSlice(allocator, "{\"mounted\":true,\"binding\":{\"name\":") catch return false;
+        appendJsonFull(&out, allocator, std.mem.sliceTo(&mounted.name, 0)) catch return false;
+        out.appendSlice(allocator, ",\"field\":") catch return false;
+        appendJsonFull(&out, allocator, std.mem.sliceTo(&mounted.field, 0)) catch return false;
+        out.appendSlice(allocator, ",\"model\":") catch return false;
+        appendJsonFull(&out, allocator, std.mem.sliceTo(&mounted.model, 0)) catch return false;
+        out.print(allocator, ",\"model_version\":{d},\"mapping\":", .{mounted.model_version}) catch return false;
+        appendJsonFull(&out, allocator, std.mem.sliceTo(&mounted.mapping, 0)) catch return false;
+        out.appendSlice(allocator, ",\"identity_sha256\":") catch return false;
+        appendJsonFull(&out, allocator, std.mem.sliceTo(&mounted.identity_sha256, 0)) catch return false;
+        out.print(allocator, "}},\"activate\":{d}}}\n", .{if (activate != 0) @as(u8, 1) else 0}) catch return false;
+        emitRaw(out.items);
+        return true;
+    }
+    if (std.mem.eql(u8, sub, "unmount") or std.mem.eql(u8, sub, "activate")) {
+        if (items.len < 5) {
+            indexUsage();
+            return false;
+        }
+        const store = allocSentinel(allocator, items[3]) orelse return false;
+        defer allocator.free(store);
+        const name = allocSentinel(allocator, items[4]) orelse return false;
+        defer allocator.free(name);
+        error_buf[0] = 0;
+        const is_unmount = std.mem.eql(u8, sub, "unmount");
+        const rc = if (is_unmount) holo_index_unmount(store.ptr, name.ptr, &error_buf, error_buf.len) else holo_index_activate(store.ptr, name.ptr, &error_buf, error_buf.len);
+        if (rc != 0) {
+            std.debug.print("index {s}: {s}\n", .{ sub, std.mem.sliceTo(&error_buf, 0) });
+            return false;
+        }
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(allocator);
+        out.print(allocator, "{{\"{s}\":true,\"name\":", .{if (is_unmount) "unmounted" else "activated"}) catch return false;
+        appendJsonFull(&out, allocator, items[4]) catch return false;
+        out.appendSlice(allocator, "}\n") catch return false;
+        emitRaw(out.items);
+        return true;
+    }
+    if (std.mem.eql(u8, sub, "rollback")) {
+        if (items.len < 4) {
+            indexUsage();
+            return false;
+        }
+        const store = allocSentinel(allocator, items[3]) orelse return false;
+        defer allocator.free(store);
+        var name: ?[:0]u8 = null;
+        defer if (name) |n| allocator.free(n);
+        if (items.len >= 5) {
+            name = allocSentinel(allocator, items[4]) orelse return false;
+        }
+        error_buf[0] = 0;
+        if (holo_index_rollback(store.ptr, if (name) |n| n.ptr else null, &error_buf, error_buf.len) != 0) {
+            std.debug.print("index rollback: {s}\n", .{std.mem.sliceTo(&error_buf, 0)});
+            return false;
+        }
+        emitRaw("{\"rolled_back\":true}\n");
+        return true;
+    }
+    if (std.mem.eql(u8, sub, "status")) {
+        if (items.len < 4) {
+            indexUsage();
+            return false;
+        }
+        const store = allocSentinel(allocator, items[3]) orelse return false;
+        defer allocator.free(store);
+        const out = allocator.alloc(u8, 64 * 1024) catch return false;
+        defer allocator.free(out);
+        error_buf[0] = 0;
+        if (holo_index_status_json(store.ptr, out.ptr, out.len, &error_buf, error_buf.len) != 0) {
+            std.debug.print("index status: {s}\n", .{std.mem.sliceTo(&error_buf, 0)});
+            return false;
+        }
+        emitRaw(std.mem.sliceTo(out, 0));
+        return true;
+    }
+    if (std.mem.eql(u8, sub, "verify")) {
+        if (items.len < 4) {
+            indexUsage();
+            return false;
+        }
+        const store = allocSentinel(allocator, items[3]) orelse return false;
+        defer allocator.free(store);
+        var mount: ?[:0]u8 = null;
+        defer if (mount) |m| allocator.free(m);
+        var deep: c_int = 0;
+        var at: usize = 4;
+        while (at < items.len) : (at += 1) {
+            if (std.mem.eql(u8, items[at], "--deep")) {
+                deep = 1;
+            } else if (std.mem.eql(u8, items[at], "--mount")) {
+                if (at + 1 >= items.len) {
+                    std.debug.print("index verify: --mount needs a name\n", .{});
+                    return false;
+                }
+                if (mount) |m| allocator.free(m);
+                mount = allocSentinel(allocator, items[at + 1]) orelse return false;
+                at += 1;
+            } else {
+                std.debug.print("index verify: unexpected argument {s}\n", .{items[at]});
+                return false;
+            }
+        }
+        const report = allocator.alloc(u8, 8192) catch return false;
+        defer allocator.free(report);
+        report[0] = 0;
+        error_buf[0] = 0;
+        if (holo_index_verify(store.ptr, if (mount) |m| m.ptr else null, deep, report.ptr, report.len, &error_buf, error_buf.len) != 0) {
+            std.debug.print("index verify: {s}\n", .{std.mem.sliceTo(&error_buf, 0)});
+            return false;
+        }
+        emitRaw(std.mem.sliceTo(report, 0));
+        return true;
+    }
+    if (std.mem.eql(u8, sub, "query")) {
+        if (items.len < 5) {
+            indexUsage();
+            return false;
+        }
+        const store = allocSentinel(allocator, items[3]) orelse return false;
+        defer allocator.free(store);
+        const query = allocSentinel(allocator, items[4]) orelse return false;
+        defer allocator.free(query);
+        var mode: []const u8 = "and";
+        var gap: u64 = 0;
+        var source_name: []const u8 = "auto";
+        var repeat: u64 = 1;
+        var at: usize = 5;
+        while (at < items.len) : (at += 1) {
+            const arg = items[at];
+            if (std.mem.eql(u8, arg, "--mode") or std.mem.eql(u8, arg, "--gap") or
+                std.mem.eql(u8, arg, "--source") or std.mem.eql(u8, arg, "--repeat"))
+            {
+                if (at + 1 >= items.len) {
+                    std.debug.print("index query: {s} needs a value\n", .{arg});
+                    return false;
+                }
+                const value = items[at + 1];
+                at += 1;
+                if (std.mem.eql(u8, arg, "--mode")) {
+                    mode = value;
+                } else if (std.mem.eql(u8, arg, "--source")) {
+                    source_name = value;
+                } else if (std.mem.eql(u8, arg, "--gap")) {
+                    gap = parseU64Flag(value) orelse {
+                        std.debug.print("index query: --gap expects an integer\n", .{});
+                        return false;
+                    };
+                } else {
+                    repeat = parseU64Flag(value) orelse {
+                        std.debug.print("index query: --repeat expects an integer\n", .{});
+                        return false;
+                    };
+                    if (repeat == 0) repeat = 1;
+                }
+            } else {
+                std.debug.print("index query: unexpected argument {s}\n", .{arg});
+                return false;
+            }
+        }
+        const backend = backendFromName(source_name) orelse {
+            std.debug.print("index query: unknown --source {s} (auto|scan|legacy|v1)\n", .{source_name});
+            return false;
+        };
+        const is_and = std.mem.eql(u8, mode, "and");
+        const is_phrase = std.mem.eql(u8, mode, "phrase");
+        const is_near = std.mem.eql(u8, mode, "near");
+        const is_score = std.mem.eql(u8, mode, "score");
+        if (!is_and and !is_phrase and !is_near and !is_score) {
+            std.debug.print("index query: unknown --mode {s} (and|phrase|near|score)\n", .{mode});
+            return false;
+        }
+        if (is_near and gap == 0) {
+            std.debug.print("index query: --mode near needs --gap >= 1\n", .{});
+            return false;
+        }
+        const effective_gap: usize = if (is_score) std.math.maxInt(usize) else @intCast(gap);
+        var hits: []usize = &[_]usize{};
+        var offsets: []usize = &[_]usize{};
+        var scores: []f64 = &[_]f64{};
+        defer if (hits.len != 0) allocator.free(hits);
+        defer if (offsets.len != 0) allocator.free(offsets);
+        defer if (scores.len != 0) allocator.free(scores);
+        var status: c_int = 0;
+        var count: usize = 0;
+        var elapsed: f64 = 0;
+        var total_elapsed: f64 = 0;
+        var reason: []const u8 = "";
+        var v1_state: []const u8 = "ok";
+        var state_name: []const u8 = "valid";
+        var source_text: []const u8 = "v1";
+        var peak_rss: u64 = 0;
+        var answered = false;
+        // A fallback store must stay alive until the JSON output is emitted:
+        // reason/source fields borrow its storage.
+        var query_store: ?*anyopaque = null;
+        defer if (query_store) |sh| holo_store_free(sh);
+        // Fast path: auto and v1 queries on a verified new index answer
+        // directly from the holo index (no store/legacy load). If the index
+        // cannot be opened or fails mid-query, fall through to the store
+        // dispatch below, which applies legacy/scan fallback and statuses.
+        if (backend == 0 or backend == 3) {
+            var dst: c_int = 0;
+            var dwhy: [512]u8 = undefined;
+            dwhy[0] = 0;
+            if (holo_index_open(store.ptr, null, &dst, &dwhy, dwhy.len)) |index_ptr| {
+                defer holo_index_close(index_ptr);
+                const cap = holo_index_doc_count(index_ptr) + 1;
+                hits = allocator.alloc(usize, cap) catch return false;
+                offsets = allocator.alloc(usize, cap) catch return false;
+                scores = allocator.alloc(f64, cap) catch return false;
+                @memset(hits, 0);
+                @memset(offsets, 0);
+                @memset(scores, 0);
+                var qwhy: [640]u8 = undefined;
+                qwhy[0] = 0;
+                var qok = true;
+                var r: u64 = 0;
+                while (r < repeat) : (r += 1) {
+                    status = 0;
+                    const t0 = holo_index_monotonic_seconds();
+                    if (is_and) {
+                        count = holo_index_query(index_ptr, query.ptr, 0, 0, hits.ptr, offsets.ptr, null, cap, &status, &qwhy, qwhy.len);
+                    } else {
+                        count = holo_index_query(index_ptr, query.ptr, if (is_phrase) @as(c_int, 1) else @as(c_int, 2), effective_gap, hits.ptr, offsets.ptr, scores.ptr, cap, &status, &qwhy, qwhy.len);
+                    }
+                    elapsed = holo_index_monotonic_seconds() - t0;
+                    total_elapsed += elapsed;
+                    if (status != 0) {
+                        qok = false;
+                        break;
+                    }
+                }
+                if (qok) {
+                    answered = true;
+                    peak_rss = holo_index_process_peak_rss_bytes();
+                } else {
+                    allocator.free(hits);
+                    hits = &[_]usize{};
+                    allocator.free(offsets);
+                    offsets = &[_]usize{};
+                    allocator.free(scores);
+                    scores = &[_]f64{};
+                    count = 0;
+                    elapsed = 0;
+                    total_elapsed = 0;
+                    status = 0;
+                }
+            }
+        }
+        if (!answered) {
+            query_store = holo_store_open(store.ptr, &error_buf, error_buf.len);
+            if (query_store == null) {
+                std.debug.print("index query: {s}\n", .{std.mem.sliceTo(&error_buf, 0)});
+                return false;
+            }
+            const store_handle = query_store.?;
+            _ = holo_store_set_text_backend(store_handle, backend);
+            const total = holo_store_node_count(store_handle);
+            const cap = total + 1;
+            hits = allocator.alloc(usize, cap) catch return false;
+            offsets = allocator.alloc(usize, cap) catch return false;
+            scores = allocator.alloc(f64, cap) catch return false;
+            @memset(hits, 0);
+            @memset(offsets, 0);
+            @memset(scores, 0);
+            var r: u64 = 0;
+            while (r < repeat) : (r += 1) {
+                status = 0;
+                const t0 = holo_index_monotonic_seconds();
+                if (is_and) {
+                    count = holo_store_match_ex(store_handle, query.ptr, hits.ptr, offsets.ptr, cap, &status);
+                } else {
+                    count = holo_store_match_phrase_ex(store_handle, query.ptr, effective_gap, hits.ptr, offsets.ptr, scores.ptr, cap, &status);
+                }
+                elapsed = holo_index_monotonic_seconds() - t0;
+                total_elapsed += elapsed;
+            }
+            reason = std.mem.sliceTo(holo_store_last_query_reason(store_handle), 0);
+            v1_state = std.mem.sliceTo(holo_store_index_v1_state_name(store_handle), 0);
+            state_name = switch (holo_store_text_index_state(store_handle)) {
+                0 => "none",
+                1 => "valid",
+                2 => "stale",
+                else => "unknown",
+            };
+            source_text = if (status == 2)
+                "none"
+            else if (status == 1)
+                "scan"
+            else if (backend == 2)
+                "legacy"
+            else if (backend != 1 and std.mem.eql(u8, v1_state, "ok"))
+                "v1"
+            else
+                "legacy";
+            peak_rss = holo_index_process_peak_rss_bytes();
+        }
+        const status_text = queryStatusName(status);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(allocator);
+        out.appendSlice(allocator, "{\"query\":") catch return false;
+        appendJsonFull(&out, allocator, items[4]) catch return false;
+        out.appendSlice(allocator, ",\"mode\":") catch return false;
+        appendJsonFull(&out, allocator, mode) catch return false;
+        if (is_score) {
+            out.appendSlice(allocator, ",\"gap\":null") catch return false;
+        } else {
+            out.print(allocator, ",\"gap\":{d}", .{gap}) catch return false;
+        }
+        out.appendSlice(allocator, ",\"requested_source\":") catch return false;
+        appendJsonFull(&out, allocator, backendName(backend)) catch return false;
+        out.appendSlice(allocator, ",\"source\":") catch return false;
+        appendJsonFull(&out, allocator, source_text) catch return false;
+        out.appendSlice(allocator, ",\"status\":") catch return false;
+        appendJsonFull(&out, allocator, status_text) catch return false;
+        out.appendSlice(allocator, ",\"index_state\":") catch return false;
+        appendJsonFull(&out, allocator, state_name) catch return false;
+        out.appendSlice(allocator, ",\"v1_state\":") catch return false;
+        appendJsonFull(&out, allocator, v1_state) catch return false;
+        out.appendSlice(allocator, ",\"reason\":") catch return false;
+        appendJsonFull(&out, allocator, reason) catch return false;
+        out.print(allocator, ",\"count\":{d},\"repeat\":{d},\"query_us\":{d},\"query_total_us\":{d},\"peak_rss_bytes\":{d},\"hits\":[",
+            .{ count, repeat, @as(u64, @intFromFloat(elapsed * 1_000_000.0)), @as(u64, @intFromFloat(total_elapsed * 1_000_000.0)), peak_rss }) catch return false;
+        var i: usize = 0;
+        while (i < count) : (i += 1) {
+            if (i > 0) out.append(allocator, ',') catch return false;
+            out.print(allocator, "{d}", .{hits[i]}) catch return false;
+        }
+        out.appendSlice(allocator, "],\"offsets\":[") catch return false;
+        i = 0;
+        while (i < count) : (i += 1) {
+            if (i > 0) out.append(allocator, ',') catch return false;
+            out.print(allocator, "{d}", .{offsets[i]}) catch return false;
+        }
+        if (is_and) {
+            out.appendSlice(allocator, "],\"scores\":null}\n") catch return false;
+        } else {
+            out.appendSlice(allocator, "],\"scores\":[") catch return false;
+            i = 0;
+            while (i < count) : (i += 1) {
+                if (i > 0) out.append(allocator, ',') catch return false;
+                out.print(allocator, "{d:.17}", .{scores[i]}) catch return false;
+            }
+            out.appendSlice(allocator, "]}\n") catch return false;
+        }
+        emitRaw(out.items);
+        return true;
+    }
+    indexUsage();
+    return false;
+}
+
 /// Reports how a query was answered, separately from the index state: an
 /// answer can be complete (degraded) even when the index is not usable.
 fn cmdStoreQuery(items: [][:0]const u8) bool {
@@ -789,12 +1507,26 @@ fn cmdStoreQuery(items: [][:0]const u8) bool {
     }
     var at: usize = 2;
     var phrase = false;
-    if (std.mem.eql(u8, items[at], "--phrase")) {
-        phrase = true;
-        at += 1;
+    var backend: ?c_int = null;
+    while (at < items.len) : (at += 1) {
+        if (std.mem.eql(u8, items[at], "--phrase")) {
+            phrase = true;
+        } else if (std.mem.eql(u8, items[at], "--backend")) {
+            if (at + 1 >= items.len) {
+                std.debug.print("store-query: --backend needs auto|scan|legacy|v1\n", .{});
+                return false;
+            }
+            backend = backendFromName(items[at + 1]) orelse {
+                std.debug.print("store-query: unknown --backend {s}\n", .{items[at + 1]});
+                return false;
+            };
+            at += 1;
+        } else {
+            break;
+        }
     }
     if (items.len < at + 2) {
-        std.debug.print("store-query: usage: holotheca store-query [--phrase] <store-dir> <query>\n", .{});
+        std.debug.print("store-query: usage: holotheca store-query [--phrase] [--backend auto|scan|legacy|v1] <store-dir> <query>\n", .{});
         return false;
     }
     const allocator = std.heap.page_allocator;
@@ -809,6 +1541,9 @@ fn cmdStoreQuery(items: [][:0]const u8) bool {
         return false;
     }
     defer holo_store_free(store);
+    if (backend) |b| {
+        _ = holo_store_set_text_backend(store, b);
+    }
     const state = holo_store_text_index_state(store);
     const total = holo_store_node_count(store);
     const hits = allocator.alloc(usize, total + 1) catch return false;
@@ -818,17 +1553,45 @@ fn cmdStoreQuery(items: [][:0]const u8) bool {
         holo_store_match_phrase_ex(store, query.ptr, 0, hits.ptr, null, null, hits.len, &status)
     else
         holo_store_match_ex(store, query.ptr, hits.ptr, null, hits.len, &status);
-    const reason = if (status == 1)
-        (if (state == 1) "the index became unusable during the query; answered by scanning" else "no usable index; answered by scanning")
-    else if (status == 2)
-        "the query could not complete (out of memory); the count is not a result"
+    const v1_state = std.mem.sliceTo(holo_store_index_v1_state_name(store), 0);
+    const v1_reason = std.mem.sliceTo(holo_store_index_v1_reason(store), 0);
+    const actual_reason = std.mem.sliceTo(holo_store_last_query_reason(store), 0);
+    var reason: []const u8 = actual_reason;
+    if (reason.len == 0) {
+        if (status == 1) {
+            reason = if (state == 1)
+                "the index became unusable during the query; answered by scanning"
+            else
+                "no usable index; answered by scanning";
+        } else if (status == 2) {
+            reason = "the query could not complete (out of memory); the count is not a result";
+        } else {
+            reason = "";
+        }
+    }
+    const source: []const u8 = if (status == 2)
+        "none"
+    else if (status == 1)
+        "scan"
+    else if ((backend orelse 0) == 2)
+        "legacy"
+    else if ((backend orelse 0) != 1 and std.mem.eql(u8, v1_state, "ok"))
+        "v1"
     else
-        "";
-    var out: [512]u8 = undefined;
-    const text = std.fmt.bufPrint(&out, "{{\"count\":{d},\"status\":\"{s}\",\"index_state\":\"{s}\",\"reason\":\"{s}\"}}\n", .{
-        count, queryStatusName(status), textIndexStateName(state), reason,
-    }) catch return false;
-    emitRaw(text);
+        "legacy";
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(allocator);
+    out.print(allocator, "{{\"count\":{d},\"status\":\"{s}\",\"index_state\":\"{s}\",\"reason\":",
+        .{ count, queryStatusName(status), textIndexStateName(state) }) catch return false;
+    appendJsonFull(&out, allocator, reason) catch return false;
+    out.appendSlice(allocator, ",\"source\":") catch return false;
+    appendJsonFull(&out, allocator, source) catch return false;
+    out.appendSlice(allocator, ",\"v1_state\":") catch return false;
+    appendJsonFull(&out, allocator, v1_state) catch return false;
+    out.appendSlice(allocator, ",\"v1_reason\":") catch return false;
+    appendJsonFull(&out, allocator, v1_reason) catch return false;
+    out.appendSlice(allocator, "}\n") catch return false;
+    emitRaw(out.items);
     return true;
 }
 
@@ -1125,8 +1888,21 @@ fn cmdSql(items: [][:0]const u8) bool {
     var statement: ?[:0]u8 = null;
     defer if (statement) |s| allocator.free(s);
     var lines = false;
+    var backend: ?c_int = null;
     var index: usize = 3;
     while (index < items.len) : (index += 1) {
+        if (std.mem.eql(u8, items[index], "--backend")) {
+            if (index + 1 >= items.len) {
+                std.debug.print("sql: --backend needs auto|scan|legacy|v1\n", .{});
+                return false;
+            }
+            backend = backendFromName(items[index + 1]) orelse {
+                std.debug.print("sql: unknown --backend {s}\n", .{items[index + 1]});
+                return false;
+            };
+            index += 1;
+            continue;
+        }
         if (std.mem.eql(u8, items[index], "--units")) {
             if (index + 1 >= items.len) {
                 std.debug.print("sql: --units needs a directory\n", .{});
@@ -1161,6 +1937,9 @@ fn cmdSql(items: [][:0]const u8) bool {
         return false;
     }
     defer holo_store_free(store);
+    if (backend) |b| {
+        _ = holo_store_set_text_backend(store, b);
+    }
     var tables: ?*anyopaque = null;
     if (units) |u| {
         tables = holo_sql_tables_open(store, u.ptr, &error_buf, error_buf.len);
@@ -1199,6 +1978,9 @@ fn cmdSql(items: [][:0]const u8) bool {
         if (pending.items.len > 0) {
             emitRaw(pending.items);
         }
+        if (holo_store_last_query_status(store) == 1) {
+            std.debug.print("sql: degraded: {s}\n", .{std.mem.sliceTo(holo_store_last_query_reason(store), 0)});
+        }
         return true;
     }
     const out = allocator.alloc(u8, 1024 * 1024) catch return false;
@@ -1208,6 +1990,9 @@ fn cmdSql(items: [][:0]const u8) bool {
         return false;
     }
     emitRaw(std.mem.sliceTo(out, 0));
+    if (holo_store_last_query_status(store) == 1) {
+        std.debug.print("sql: degraded: {s}\n", .{std.mem.sliceTo(holo_store_last_query_reason(store), 0)});
+    }
     return true;
 }
 fn cmdStoreIndex(items: [][:0]const u8) bool {
@@ -3196,7 +3981,7 @@ fn cmdHealth(args: []const [:0]const u8) bool {
         if (!verified) {
             out.appendSlice(allocator, "\"unverified\"") catch return false;
         } else {
-            // Core owns the formula: (declared 鈭?observed) 鈭?absent.
+            // Core owns the formula: (declared 閳?observed) 閳?absent.
             out.append(allocator, '[') catch return false;
             const effective_count = holo_registry_plugin_effective_count(registry, index);
             var effective_index: usize = 0;
@@ -3423,6 +4208,37 @@ pub fn main(init: std.process.Init) !void {
         usage();
         return;
     }
+    if (std.mem.eql(u8, command, "volume")) {
+        // The volume commands return their own exit code (10 + HOLO_VOLUME_*).
+        const volume_code = volume_commands.run(items, init.io);
+        if (volume_code != 0) {
+            std.process.exit(@intCast(volume_code));
+        }
+        return;
+    }
+    if (std.mem.eql(u8, command, "history") or std.mem.eql(u8, command, "pool")) {
+        // WP03 history/pool commands: the C dispatcher parses arguments and
+        // returns the CLI exit code (0, 2 usage, or 10 + HOLO_* code).
+        const hp_code = history_commands.run(items, init.io);
+        if (hp_code != 0) {
+            std.process.exit(@intCast(hp_code));
+        }
+        return;
+    }
+    if (std.mem.eql(u8, command, "release")) {
+        // WP04 release export/verify commands (C dispatcher; exit = 10 + code).
+        const release_code = release_commands.run(items, init.io);
+        if (release_code != 0) {
+            std.process.exit(@intCast(release_code));
+        }
+        return;
+    }
+    if (std.mem.eql(u8, command, "index")) {
+        if (!cmdIndex(items)) {
+            std.process.exit(1);
+        }
+        return;
+    }
     const ok = if (std.mem.eql(u8, command, "demo"))
         cmdDemo(items)
     else if (std.mem.eql(u8, command, "unit"))
@@ -3505,3 +4321,4 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(1);
     }
 }
+
