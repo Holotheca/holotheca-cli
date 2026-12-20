@@ -7,6 +7,8 @@ const object_actions = @import("object_actions.zig");
 const volume_commands = @import("volume_commands.zig");
 const history_commands = @import("history_commands.zig");
 const release_commands = @import("release_commands.zig");
+const bundle_commands = @import("bundle_commands.zig");
+const pilot_commands = @import("pilot_commands.zig");
 // The CLI shares the SDK's byte-order primitives with the plugins, so the
 // argument encoding and the result decoding cannot drift. Nothing from the
 // plugin ABI is linked: plugins stay runtime-loaded through the core C API.
@@ -4233,6 +4235,20 @@ pub fn main(init: std.process.Init) !void {
         }
         return;
     }
+    if (std.mem.eql(u8, command, "bundle")) {
+        const bundle_code = bundle_commands.run(items, init.io);
+        if (bundle_code != 0) {
+            std.process.exit(@intCast(bundle_code));
+        }
+        return;
+    }
+    if (std.mem.eql(u8, command, "pilot")) {
+        const pilot_code = pilot_commands.run(items);
+        if (pilot_code != 0) {
+            std.process.exit(@intCast(pilot_code));
+        }
+        return;
+    }
     if (std.mem.eql(u8, command, "index")) {
         if (!cmdIndex(items)) {
             std.process.exit(1);
@@ -4321,4 +4337,3 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(1);
     }
 }
-
