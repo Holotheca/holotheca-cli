@@ -59,6 +59,8 @@ extern fn fseek(stream: ?*anyopaque, offset: c_long, whence: c_int) c_int;
 extern fn ftell(stream: ?*anyopaque) c_long;
 extern fn fread(ptr: [*]u8, size: usize, count: usize, stream: ?*anyopaque) usize;
 extern fn fclose(stream: ?*anyopaque) c_int;
+extern fn holo_bundle_io_stats_begin() c_int;
+extern fn holo_bundle_io_stats_end() void;
 
 const SEEK_SET: c_int = 0;
 const SEEK_END: c_int = 2;
@@ -68,6 +70,57 @@ fn allocSentinel(allocator: std.mem.Allocator, text: []const u8) ?[:0]u8 {
     const buffer = allocator.allocSentinel(u8, text.len, 0) catch return null;
     @memcpy(buffer[0..text.len], text);
     return buffer;
+}
+
+fn isZimPath(path: []const u8) bool {
+    return std.ascii.endsWithIgnoreCase(path, ".zim") or
+        std.ascii.endsWithIgnoreCase(path, ".zimaa");
+}
+
+// Mirrors the legacy Store SQL lexer's leading keyword check: skip ASCII
+// whitespace, then match EXPLAIN case-insensitively at a word boundary.
+fn legacySqlStartsWithExplain(sql: []const u8) bool {
+    var at: usize = 0;
+    while (at < sql.len) : (at += 1) {
+        const c = sql[at];
+        if (c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == 11 or c == 12) continue;
+        break;
+    }
+    const keyword = "explain";
+    if (sql.len - at < keyword.len) return false;
+    for (keyword, 0..) |want, offset| {
+        var c = sql[at + offset];
+        if (c >= 'A' and c <= 'Z') c += 'a' - 'A';
+        if (c != want) return false;
+    }
+    const end = at + keyword.len;
+    if (end < sql.len) {
+        const next = sql[end];
+        if ((next >= 'a' and next <= 'z') or
+            (next >= 'A' and next <= 'Z') or
+            (next >= '0' and next <= '9') or
+            next == '_' or next >= 0x80)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+// A logical `name.zim` path is a regular file when the archive is single-file.
+// For a split archive it may not exist while `name.zimaa` does; the optional
+// ZIM driver performs the actual multipart open.
+fn querySourceKind(path: [:0]const u8) c_int {
+    const kind = holo_query_path_kind(path.ptr);
+    if (kind == 0 and std.ascii.endsWithIgnoreCase(path, ".zim")) {
+        const allocator = std.heap.page_allocator;
+        const joined = std.fmt.allocPrint(allocator, "{s}aa", .{path[0..path.len]}) catch return kind;
+        defer allocator.free(joined);
+        const sentinel = allocSentinel(allocator, joined) orelse return kind;
+        defer allocator.free(sentinel);
+        if (holo_query_path_kind(sentinel.ptr) == 1) return 1;
+    }
+    return kind;
 }
 
 fn readFileBytes(allocator: std.mem.Allocator, path: [:0]const u8) ?[]u8 {
@@ -146,6 +199,9 @@ extern fn holo_store_find_id(store: ?*anyopaque, id: [*:0]const u8) c_long;
 extern fn holo_store_prop_string(store: ?*anyopaque, index: usize, key: [*:0]const u8) ?[*:0]const u8;
 extern fn holo_store_build_index(dir: [*:0]const u8, error_out: [*]u8, error_len: usize) c_int;
 extern fn holo_store_has_index(store: ?*anyopaque) c_int;
+extern fn holo_store_has_edge_index(store: ?*anyopaque) c_int;
+extern fn holo_store_has_edge_prop_index(store: ?*anyopaque) c_int;
+extern fn holo_store_has_type_index(store: ?*anyopaque) c_int;
 extern fn holo_store_build_text_index(dir: [*:0]const u8, key: [*:0]const u8, error_out: [*]u8, error_len: usize) c_int;
 extern fn holo_store_has_text_index(store: ?*anyopaque) c_int;
 extern fn holo_store_text_index_state(store: ?*anyopaque) c_int;
@@ -159,6 +215,183 @@ extern fn holo_sql_tables_free(tables: ?*anyopaque) void;
 extern fn holo_sql_cursor_open(store: ?*anyopaque, tables: ?*anyopaque, sql: [*:0]const u8, error_out: [*]u8, error_len: usize) ?*anyopaque;
 extern fn holo_sql_cursor_next(cursor: ?*anyopaque, out: [*]u8, out_cap: usize, error_out: [*]u8, error_len: usize) c_int;
 extern fn holo_sql_cursor_close(cursor: ?*anyopaque) void;
+extern fn holo_query_catalog_new() ?*anyopaque;
+extern fn holo_query_catalog_free(catalog: ?*anyopaque) void;
+extern fn holo_query_catalog_add_bundle(catalog: ?*anyopaque, alias: ?[*:0]const u8, path: [*:0]const u8, error_out: [*]u8, error_len: usize) c_int;
+extern fn holo_query_catalog_add_csv(catalog: ?*anyopaque, alias: ?[*:0]const u8, table_name: ?[*:0]const u8, path: [*:0]const u8, delimiter: u8, has_header: c_int, error_out: [*]u8, error_len: usize) c_int;
+extern fn holo_query_catalog_add_json(catalog: ?*anyopaque, alias: ?[*:0]const u8, table_name: ?[*:0]const u8, path: [*:0]const u8, error_out: [*]u8, error_len: usize) c_int;
+extern fn holo_query_catalog_add_store(catalog: ?*anyopaque, alias: ?[*:0]const u8, dir: [*:0]const u8, error_out: [*]u8, error_len: usize) c_int;
+extern fn holo_query_open(catalog: ?*anyopaque, sql: [*:0]const u8, error_out: [*]u8, error_len: usize) ?*anyopaque;
+extern fn holo_query_next(cursor: ?*anyopaque, out: [*]u8, out_cap: usize, error_out: [*]u8, error_len: usize) c_int;
+extern fn holo_query_close(cursor: ?*anyopaque) void;
+extern fn holo_query_is_explain(cursor: ?*anyopaque) c_int;
+extern fn holo_query_open_ex(catalog: ?*anyopaque, sql: [*:0]const u8, flags: c_uint, error_out: [*]u8, error_len: usize) ?*anyopaque;
+const QueryOptions = extern struct {
+    flags: c_uint,
+    memory_limit_bytes: usize,
+    temp_dir: ?[*:0]const u8,
+    hash_memory_limit_bytes: usize,
+};
+extern fn holo_query_open_options(catalog: ?*anyopaque, sql: [*:0]const u8, options: *const QueryOptions, error_out: [*]u8, error_len: usize) ?*anyopaque;
+extern fn holo_query_catalog_add_virtual(catalog: ?*anyopaque, alias: ?[*:0]const u8, definition: *const anyopaque, error_out: [*]u8, error_len: usize) c_int;
+extern fn holo_query_path_kind(path: [*:0]const u8) c_int;
+
+// Optional ZIM driver ABI 2 (dynamic library; not linked into this executable).
+const ZimDriverHost = extern struct {
+    abi: u32,
+    catalog_add_virtual: ?*const fn (?*anyopaque, ?*anyopaque, ?[*:0]const u8, *const anyopaque, ?[*]u8, usize) callconv(.c) c_int,
+};
+const ZimDriverRegister = *const fn (u32, *const ZimDriverHost, ?*anyopaque, ?*anyopaque, [*:0]const u8, ?[*:0]const u8, *?*anyopaque, [*]u8, usize) callconv(.c) c_int;
+const ZimDriverClose = *const fn (?*anyopaque) callconv(.c) void;
+const ZimDriverSetSearch = *const fn (?[*:0]const u8, ?[*:0]const u8, c_int) callconv(.c) void;
+const ZimDriverSetSearchPage = *const fn (?[*:0]const u8, ?[*:0]const u8, c_int, c_int) callconv(.c) void;
+
+extern "kernel32" fn LoadLibraryW(lpLibFileName: [*:0]const u16) callconv(.winapi) ?*anyopaque;
+extern "kernel32" fn GetProcAddress(hModule: ?*anyopaque, lpProcName: [*:0]const u8) callconv(.winapi) ?*anyopaque;
+extern "kernel32" fn FreeLibrary(hModule: ?*anyopaque) callconv(.winapi) c_int;
+
+// Minimal cross-platform dynamic-library wrapper.  Zig 0.17's std.DynLib
+// does not implement Windows, so Windows uses kernel32 directly.
+const ZimLib = struct {
+    win_handle: ?*anyopaque = null,
+    dyn: ?std.DynLib = null,
+
+    fn open(allocator: std.mem.Allocator, path: []const u8) !ZimLib {
+        if (builtin.os.tag == .windows) {
+            const wide = try std.unicode.utf8ToUtf16LeAllocZ(allocator, path);
+            defer allocator.free(wide);
+            const h = LoadLibraryW(wide.ptr) orelse return error.FileNotFound;
+            return .{ .win_handle = h };
+        } else {
+            return .{ .dyn = try std.DynLib.open(path) };
+        }
+    }
+
+    fn lookup(self: *ZimLib, comptime T: type, name: [:0]const u8) ?T {
+        if (builtin.os.tag == .windows) {
+            const p = GetProcAddress(self.win_handle, name.ptr) orelse return null;
+            return @ptrCast(@alignCast(p));
+        } else {
+            if (self.dyn) |*d| return d.lookup(T, name);
+            return null;
+        }
+    }
+
+    fn close(self: *ZimLib) void {
+        if (builtin.os.tag == .windows) {
+            if (self.win_handle) |h| {
+                _ = FreeLibrary(h);
+            }
+            self.win_handle = null;
+        } else {
+            if (self.dyn) |*d| d.close();
+            self.dyn = null;
+        }
+    }
+};
+
+fn zimHostAddVirtual(host_ctx: ?*anyopaque, catalog: ?*anyopaque, alias: ?[*:0]const u8, definition: *const anyopaque, error_out: ?[*]u8, error_len: usize) callconv(.c) c_int {
+    _ = host_ctx;
+    const errp = error_out orelse return -1;
+    return holo_query_catalog_add_virtual(catalog, alias, definition, errp, error_len);
+}
+
+fn defaultZimDriverName() [:0]const u8 {
+    if (builtin.os.tag == .windows) return "holotheca-zim-driver.dll";
+    if (builtin.os.tag == .macos or builtin.os.tag == .ios) return "libholotheca-zim-driver.dylib";
+    return "libholotheca-zim-driver.so";
+}
+
+// Holds the optional ZIM shared library and every archive handle registered
+// into one query catalog.  Callers must free the catalog before deinit().
+const ZimRuntime = struct {
+    allocator: std.mem.Allocator,
+    lib: ?ZimLib = null,
+    register_fn: ?ZimDriverRegister = null,
+    close_fn: ?ZimDriverClose = null,
+    set_search_fn: ?ZimDriverSetSearch = null,
+    set_search_page_fn: ?ZimDriverSetSearchPage = null,
+    search_query: ?[]const u8 = null,
+    search_adapter: ?[]const u8 = null,
+    search_limit: c_int = 20,
+    search_offset: c_int = 0,
+    handles: std.ArrayList(*anyopaque) = .empty,
+
+    fn ensureLoaded(self: *ZimRuntime, hint: ?[]const u8) bool {
+        if (self.lib != null) return true;
+        const driver_path = hint orelse defaultZimDriverName();
+        self.lib = ZimLib.open(self.allocator, driver_path) catch {
+            std.debug.print("sql: optional ZIM driver library not found ({s}); build holotheca-zim-driver and install it beside holotheca, or pass --zim-driver PATH\n", .{driver_path});
+            return false;
+        };
+        if (self.lib) |*lib| {
+            self.register_fn = lib.lookup(ZimDriverRegister, "holo_zim_driver_register");
+            self.close_fn = lib.lookup(ZimDriverClose, "holo_zim_driver_close");
+            self.set_search_fn = lib.lookup(ZimDriverSetSearch, "holo_zim_driver_set_search");
+            self.set_search_page_fn = lib.lookup(ZimDriverSetSearchPage, "holo_zim_driver_set_search_page");
+        }
+        if (self.register_fn == null or self.close_fn == null) {
+            std.debug.print("sql: ZIM driver library is missing holo_zim_driver_register or holo_zim_driver_close\n", .{});
+            return false;
+        }
+        return true;
+    }
+
+    fn register(self: *ZimRuntime, catalog: ?*anyopaque, path: [*:0]const u8, alias: ?[*:0]const u8, hint: ?[]const u8) bool {
+        if (!self.ensureLoaded(hint)) return false;
+        if (self.search_query) |query| {
+            if (self.set_search_fn == null and self.set_search_page_fn == null) {
+                std.debug.print("sql: --zim-search requires a ZIM driver with optional search support (holo_zim_driver_set_search)\n", .{});
+                return false;
+            }
+            if (self.search_offset > 0 and self.set_search_page_fn == null) {
+                std.debug.print("sql: --zim-search-offset requires a newer ZIM driver with holo_zim_driver_set_search_page\n", .{});
+                return false;
+            }
+            const query_z = allocSentinel(self.allocator, query) orelse return false;
+            defer self.allocator.free(query_z);
+            var adapter_z: ?[:0]u8 = null;
+            defer if (adapter_z) |a| self.allocator.free(a);
+            if (self.search_adapter) |adapter| {
+                adapter_z = allocSentinel(self.allocator, adapter) orelse return false;
+            }
+            if (self.set_search_page_fn) |set_page| {
+                set_page(query_z.ptr, if (adapter_z) |a| a.ptr else null,
+                         self.search_limit, self.search_offset);
+            } else {
+                self.set_search_fn.?(query_z.ptr, if (adapter_z) |a| a.ptr else null, self.search_limit);
+            }
+        } else if (self.search_adapter != null) {
+            std.debug.print("sql: --zim-xapian-adapter requires --zim-search\n", .{});
+            return false;
+        }
+        var host = ZimDriverHost{ .abi = 2, .catalog_add_virtual = &zimHostAddVirtual };
+        var handle: ?*anyopaque = null;
+        var zerr: [1024]u8 = undefined;
+        zerr[0] = 0;
+        const rc = self.register_fn.?(2, &host, null, catalog, path, alias, &handle, &zerr, zerr.len);
+        if (handle) |h| {
+            self.handles.append(self.allocator, h) catch {
+                std.debug.print("sql: out of memory tracking ZIM handle\n", .{});
+                return false;
+            };
+        }
+        if (rc != 0) {
+            std.debug.print("sql: ZIM driver: {s}\n", .{std.mem.sliceTo(&zerr, 0)});
+            return false;
+        }
+        return true;
+    }
+
+    fn deinit(self: *ZimRuntime) void {
+        for (self.handles.items) |h| {
+            if (self.close_fn) |close_fn| close_fn(h);
+        }
+        self.handles.deinit(self.allocator);
+        if (self.lib) |*lib| lib.close();
+        self.lib = null;
+    }
+};
 
 const HoloAlignResult = extern struct {
     start: usize,
@@ -175,9 +408,18 @@ var g_allow_unsigned = false;
 
 // Responses go to stdout (pipeable); diagnostics stay on stderr.
 var g_io: std.Io = undefined;
+var g_output_failed = false;
 
 fn emitRaw(text: []const u8) void {
-    std.Io.File.stdout().writeStreamingAll(g_io, text) catch return;
+    std.Io.File.stdout().writeStreamingAll(g_io, text) catch {
+        g_output_failed = true;
+    };
+}
+
+fn sqlOutputOk() bool {
+    if (!g_output_failed) return true;
+    std.debug.print("sql: output write failed\n", .{});
+    return false;
 }
 
 fn emitResponse(text: []const u8) void {
@@ -245,6 +487,7 @@ fn usage() void {
         \\  holotheca store-prop <store-dir> <id> <key>
         \\  holotheca store-edge-prop <store-dir> <src> <label> <dst> <key>
         \\  holotheca sql <store-dir> [--units <dir>] "SELECT ... FROM nodes|<table> ..."
+        \\  holotheca sql <file.holobundle|file.csv|file.tsv|file.json|file.jsonl|file.zim|file.zimaa> [--lines] [--attach a=path] [--abort-after N] [--evidence] [--memory-limit BYTES] [--hash-memory-limit BYTES] [--temp-dir DIR] [--zim-driver PATH] "SELECT ..."
         \\  holotheca align <haystack-file> <needle> [--min <bp>]
         \\  holotheca verify-sig <public-key-hex> <file>
         \\  holotheca object <subcommand> ...   (A05 region image, composition, import, single plugin call)
@@ -788,7 +1031,7 @@ fn cmdStoreStat(items: [][:0]const u8) bool {
     }
     defer holo_store_free(store);
     var out: [320]u8 = undefined;
-    const text = std.fmt.bufPrint(&out, "{{\"nodes\":{d},\"edges\":{d},\"indexed\":{s},\"text_indexed\":{s},\"text_index_state\":\"{s}\"}}\n", .{ holo_store_node_count(store), holo_store_edge_count(store), if (holo_store_has_index(store) != 0) "true" else "false", if (holo_store_has_text_index(store) != 0) "true" else "false", textIndexStateName(holo_store_text_index_state(store)) }) catch return false;
+    const text = std.fmt.bufPrint(&out, "{{\"nodes\":{d},\"edges\":{d},\"indexed\":{s},\"node_types_indexed\":{s},\"edge_indexed\":{s},\"edge_props_indexed\":{s},\"text_indexed\":{s},\"text_index_state\":\"{s}\"}}\n", .{ holo_store_node_count(store), holo_store_edge_count(store), if (holo_store_has_index(store) != 0) "true" else "false", if (holo_store_has_type_index(store) != 0) "true" else "false", if (holo_store_has_edge_index(store) != 0) "true" else "false", if (holo_store_has_edge_prop_index(store) != 0) "true" else "false", if (holo_store_has_text_index(store) != 0) "true" else "false", textIndexStateName(holo_store_text_index_state(store)) }) catch return false;
     emitRaw(text);
     return true;
 }
@@ -1879,9 +2122,11 @@ fn cmdAlign(items: [][:0]const u8) bool {
 }
 fn cmdSql(items: [][:0]const u8) bool {
     if (items.len < 4) {
-        std.debug.print("sql: usage: holotheca sql <store-dir> [--units <dir>] \"SELECT ... FROM nodes|<table> ...\"\n", .{});
+        std.debug.print("sql: usage: holotheca sql <store-dir | file.holobundle | file.csv | file.json | file.jsonl | file.zim | file.zimaa> [--store-unified] [--units <dir>] [--lines] [--attach alias=path] [--abort-after N] [--evidence] [--memory-limit BYTES] [--hash-memory-limit BYTES] [--temp-dir DIR] [--zim-driver PATH] \"SELECT ...\"\n", .{});
         return false;
     }
+    _ = holo_bundle_io_stats_begin();
+    defer holo_bundle_io_stats_end();
     const allocator = std.heap.page_allocator;
     const dir = allocSentinel(allocator, items[2]) orelse return false;
     defer allocator.free(dir);
@@ -1890,7 +2135,22 @@ fn cmdSql(items: [][:0]const u8) bool {
     var statement: ?[:0]u8 = null;
     defer if (statement) |s| allocator.free(s);
     var lines = false;
+    var evidence = false;
+    var memory_limit: ?usize = null;
+    var hash_memory_limit: ?usize = null;
+    var temp_dir: ?[]const u8 = null;
+    var zim_driver_path: ?[]const u8 = null;
+    var zim_search_query: ?[]const u8 = null;
+    var zim_xapian_adapter: ?[]const u8 = null;
+    var zim_search_limit: c_int = 20;
+    var zim_search_limit_given = false;
+    var zim_search_offset: c_int = 0;
+    var zim_search_offset_given = false;
     var backend: ?c_int = null;
+    var store_unified = false;
+    var abort_after: ?usize = null;
+    var attaches: std.ArrayList([]const u8) = .empty;
+    defer attaches.deinit(allocator);
     var index: usize = 3;
     while (index < items.len) : (index += 1) {
         if (std.mem.eql(u8, items[index], "--backend")) {
@@ -1918,8 +2178,143 @@ fn cmdSql(items: [][:0]const u8) bool {
             index += 1;
             continue;
         }
+        if (std.mem.eql(u8, items[index], "--store-unified")) {
+            store_unified = true;
+            continue;
+        }
         if (std.mem.eql(u8, items[index], "--lines")) {
             lines = true;
+            continue;
+        }
+        if (std.mem.eql(u8, items[index], "--abort-after")) {
+            if (index + 1 >= items.len) {
+                std.debug.print("sql: --abort-after needs a non-negative row count\n", .{});
+                return false;
+            }
+            abort_after = std.fmt.parseInt(usize, items[index + 1], 10) catch {
+                std.debug.print("sql: invalid --abort-after value {s}\n", .{items[index + 1]});
+                return false;
+            };
+            index += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, items[index], "--attach")) {
+            if (index + 1 >= items.len) {
+                std.debug.print("sql: --attach needs alias=path\n", .{});
+                return false;
+            }
+            attaches.append(allocator, items[index + 1]) catch return false;
+            index += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, items[index], "--evidence")) {
+            evidence = true;
+            continue;
+        }
+        if (std.mem.eql(u8, items[index], "--memory-limit")) {
+            if (index + 1 >= items.len) {
+                std.debug.print("sql: --memory-limit needs a byte count\n", .{});
+                return false;
+            }
+            memory_limit = std.fmt.parseInt(usize, items[index + 1], 10) catch {
+                std.debug.print("sql: invalid --memory-limit value {s}\n", .{items[index + 1]});
+                return false;
+            };
+            if (memory_limit.? == 0) {
+                std.debug.print("sql: --memory-limit must be greater than zero\n", .{});
+                return false;
+            }
+            index += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, items[index], "--temp-dir")) {
+            if (index + 1 >= items.len) {
+                std.debug.print("sql: --temp-dir needs a directory path\n", .{});
+                return false;
+            }
+            temp_dir = items[index + 1];
+            index += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, items[index], "--hash-memory-limit")) {
+            if (index + 1 >= items.len) {
+                std.debug.print("sql: --hash-memory-limit needs a byte count\n", .{});
+                return false;
+            }
+            hash_memory_limit = std.fmt.parseInt(usize, items[index + 1], 10) catch {
+                std.debug.print("sql: invalid --hash-memory-limit value {s}\n", .{items[index + 1]});
+                return false;
+            };
+            if (hash_memory_limit.? == 0) {
+                std.debug.print("sql: --hash-memory-limit must be greater than zero\n", .{});
+                return false;
+            }
+            index += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, items[index], "--zim-driver")) {
+            if (index + 1 >= items.len) {
+                std.debug.print("sql: --zim-driver needs a shared library path\n", .{});
+                return false;
+            }
+            zim_driver_path = items[index + 1];
+            index += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, items[index], "--zim-search")) {
+            if (index + 1 >= items.len) {
+                std.debug.print("sql: --zim-search needs a query string\n", .{});
+                return false;
+            }
+            if (items[index + 1].len == 0) {
+                std.debug.print("sql: --zim-search query is empty\n", .{});
+                return false;
+            }
+            zim_search_query = items[index + 1];
+            index += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, items[index], "--zim-search-limit")) {
+            if (index + 1 >= items.len) {
+                std.debug.print("sql: --zim-search-limit needs a row count\n", .{});
+                return false;
+            }
+            zim_search_limit = std.fmt.parseInt(c_int, items[index + 1], 10) catch {
+                std.debug.print("sql: invalid --zim-search-limit value {s}\n", .{items[index + 1]});
+                return false;
+            };
+            if (zim_search_limit < 1 or zim_search_limit > 10000) {
+                std.debug.print("sql: --zim-search-limit must be between 1 and 10000\n", .{});
+                return false;
+            }
+            zim_search_limit_given = true;
+            index += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, items[index], "--zim-search-offset")) {
+            if (index + 1 >= items.len) {
+                std.debug.print("sql: --zim-search-offset needs a hit count\n", .{});
+                return false;
+            }
+            zim_search_offset = std.fmt.parseInt(c_int, items[index + 1], 10) catch {
+                std.debug.print("sql: invalid --zim-search-offset value {s}\n", .{items[index + 1]});
+                return false;
+            };
+            if (zim_search_offset < 0 or zim_search_offset > 10000) {
+                std.debug.print("sql: --zim-search-offset must be between 0 and 10000\n", .{});
+                return false;
+            }
+            zim_search_offset_given = true;
+            index += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, items[index], "--zim-xapian-adapter")) {
+            if (index + 1 >= items.len) {
+                std.debug.print("sql: --zim-xapian-adapter needs a shared library path\n", .{});
+                return false;
+            }
+            zim_xapian_adapter = items[index + 1];
+            index += 1;
             continue;
         }
         if (statement != null) {
@@ -1932,7 +2327,257 @@ fn cmdSql(items: [][:0]const u8) bool {
         std.debug.print("sql: missing statement\n", .{});
         return false;
     }
+    if (zim_search_limit_given and zim_search_query == null) {
+        std.debug.print("sql: --zim-search-limit requires --zim-search\n", .{});
+        return false;
+    }
+    if (zim_search_offset_given and zim_search_query == null) {
+        std.debug.print("sql: --zim-search-offset requires --zim-search\n", .{});
+        return false;
+    }
+    if (zim_search_query != null and zim_search_offset + zim_search_limit > 10000) {
+        std.debug.print("sql: --zim-search-offset + --zim-search-limit must be <= 10000\n", .{});
+        return false;
+    }
+    if (zim_xapian_adapter != null and zim_search_query == null) {
+        std.debug.print("sql: --zim-xapian-adapter requires --zim-search\n", .{});
+        return false;
+    }
     var error_buf: [1024]u8 = undefined;
+    // Single-file sources (Holobundle and delimited tables) use the unified
+    // read-only query engine directly on the file.  Store directories keep the
+    // existing SQL path unless attachments or --store-unified request the
+    // unified catalog.
+    const path_kind = querySourceKind(dir);
+    if (store_unified and path_kind != 2) {
+        std.debug.print("sql: --store-unified requires a Store directory primary source\n", .{});
+        return false;
+    }
+    if (path_kind == 1 or (path_kind == 2 and (attaches.items.len > 0 or store_unified))) {
+        if (units != null or backend != null) {
+            if (path_kind == 2) {
+                std.debug.print("sql: --units/--backend cannot be combined with --attach or --store-unified\n", .{});
+            } else {
+                std.debug.print("sql: --units and --backend are only valid for Store directories\n", .{});
+            }
+            return false;
+        }
+        const is_zim = isZimPath(items[2]);
+        var any_zim = is_zim;
+        for (attaches.items) |spec| {
+            if (isZimPath(spec)) any_zim = true;
+        }
+        if (zim_driver_path != null and !any_zim) {
+            std.debug.print("sql: --zim-driver is only valid when a .zim source is used\n", .{});
+            return false;
+        }
+        if ((zim_search_query != null or zim_xapian_adapter != null) and !any_zim) {
+            std.debug.print("sql: --zim-search/--zim-xapian-adapter are only valid when a .zim source is used\n", .{});
+            return false;
+        }
+        const catalog = holo_query_catalog_new() orelse {
+            std.debug.print("sql: out of memory\n", .{});
+            return false;
+        };
+        var zim_runtime = ZimRuntime{ .allocator = allocator };
+        zim_runtime.search_query = zim_search_query;
+        zim_runtime.search_adapter = zim_xapian_adapter;
+        zim_runtime.search_limit = zim_search_limit;
+        zim_runtime.search_offset = zim_search_offset;
+        defer {
+            holo_query_catalog_free(catalog);
+            zim_runtime.deinit();
+        }
+        const primary_alias: ?[*:0]const u8 = if (attaches.items.len > 0) "main" else null;
+        const is_csv = std.ascii.endsWithIgnoreCase(items[2], ".csv") or
+            std.ascii.endsWithIgnoreCase(items[2], ".tsv");
+        const is_json = std.ascii.endsWithIgnoreCase(items[2], ".json") or
+            std.ascii.endsWithIgnoreCase(items[2], ".jsonl") or
+            std.ascii.endsWithIgnoreCase(items[2], ".ndjson");
+        if (path_kind == 2) {
+            if (holo_query_catalog_add_store(catalog, primary_alias, dir.ptr, &error_buf, error_buf.len) != 0) {
+                std.debug.print("sql: {s}\n", .{std.mem.sliceTo(&error_buf, 0)});
+                return false;
+            }
+        } else if (is_csv) {
+            if (holo_query_catalog_add_csv(catalog, primary_alias, null, dir.ptr, 0, 1, &error_buf, error_buf.len) != 0) {
+                std.debug.print("sql: {s}\n", .{std.mem.sliceTo(&error_buf, 0)});
+                return false;
+            }
+        } else if (is_json) {
+            if (holo_query_catalog_add_json(catalog, primary_alias, null, dir.ptr, &error_buf, error_buf.len) != 0) {
+                std.debug.print("sql: {s}\n", .{std.mem.sliceTo(&error_buf, 0)});
+                return false;
+            }
+        } else if (is_zim) {
+            if (!zim_runtime.register(catalog, dir.ptr, primary_alias, zim_driver_path)) return false;
+        } else if (holo_query_catalog_add_bundle(catalog, primary_alias, dir.ptr, &error_buf, error_buf.len) != 0) {
+            std.debug.print("sql: {s}\n", .{std.mem.sliceTo(&error_buf, 0)});
+            return false;
+        }
+        for (attaches.items) |spec| {
+            const eq = std.mem.indexOfScalar(u8, spec, '=') orelse {
+                std.debug.print("sql: --attach expects alias=path (got {s})\n", .{spec});
+                return false;
+            };
+            if (eq == 0 or eq + 1 >= spec.len) {
+                std.debug.print("sql: --attach expects alias=path (got {s})\n", .{spec});
+                return false;
+            }
+            const alias = allocSentinel(allocator, spec[0..eq]) orelse return false;
+            defer allocator.free(alias);
+            const apath = allocSentinel(allocator, spec[eq + 1 ..]) orelse return false;
+            defer allocator.free(apath);
+            const apath_kind = querySourceKind(apath);
+            if (apath_kind != 1 and apath_kind != 2) {
+                std.debug.print("sql: attach {s}: not a regular file or Store directory\n", .{spec});
+                return false;
+            }
+            const a_csv = std.ascii.endsWithIgnoreCase(apath, ".csv") or
+                std.ascii.endsWithIgnoreCase(apath, ".tsv");
+            const a_json = std.ascii.endsWithIgnoreCase(apath, ".json") or
+                std.ascii.endsWithIgnoreCase(apath, ".jsonl") or
+                std.ascii.endsWithIgnoreCase(apath, ".ndjson");
+            if (isZimPath(apath)) {
+                if (!zim_runtime.register(catalog, apath.ptr, alias.ptr, zim_driver_path)) return false;
+            } else {
+                const arc = if (apath_kind == 2)
+                    holo_query_catalog_add_store(catalog, alias.ptr, apath.ptr, &error_buf, error_buf.len)
+                else if (a_csv)
+                    holo_query_catalog_add_csv(catalog, alias.ptr, null, apath.ptr, 0, 1, &error_buf, error_buf.len)
+                else if (a_json)
+                    holo_query_catalog_add_json(catalog, alias.ptr, null, apath.ptr, &error_buf, error_buf.len)
+                else
+                    holo_query_catalog_add_bundle(catalog, alias.ptr, apath.ptr, &error_buf, error_buf.len);
+                if (arc != 0) {
+                    std.debug.print("sql: attach {s}: {s}\n", .{ spec, std.mem.sliceTo(&error_buf, 0) });
+                    return false;
+                }
+            }
+        }
+        var temp_sentinel: ?[:0]u8 = null;
+        defer if (temp_sentinel) |p| allocator.free(p);
+        if (temp_dir) |td| {
+            temp_sentinel = allocSentinel(allocator, td) orelse return false;
+            if (holo_query_path_kind(temp_sentinel.?.ptr) != 2) {
+                std.debug.print("sql: --temp-dir is not a directory: {s}\n", .{td});
+                return false;
+            }
+        }
+        const qopts = QueryOptions{
+            .flags = if (evidence) 1 else 0,
+            .memory_limit_bytes = memory_limit orelse 0,
+            .temp_dir = if (temp_sentinel) |p| p.ptr else null,
+            .hash_memory_limit_bytes = hash_memory_limit orelse 0,
+        };
+        const cursor = holo_query_open_options(catalog, statement.?.ptr, &qopts, &error_buf, error_buf.len) orelse {
+            std.debug.print("sql: {s}\n", .{std.mem.sliceTo(&error_buf, 0)});
+            return false;
+        };
+        defer holo_query_close(cursor);
+        const is_explain = holo_query_is_explain(cursor) != 0;
+        const rowbuf = allocator.alloc(u8, 16 * 1024 * 1024) catch {
+            std.debug.print("sql: out of memory\n", .{});
+            return false;
+        };
+        defer allocator.free(rowbuf);
+        var pending: std.ArrayList(u8) = .empty;
+        defer pending.deinit(allocator);
+        var prefix_written = false;
+        var first = true;
+        var ok = true;
+        var emitted: usize = 0;
+        var cancelled = false;
+        while (true) {
+            if (abort_after) |max_rows| {
+                if (emitted >= max_rows) {
+                    cancelled = true;
+                    break;
+                }
+            }
+            const step = holo_query_next(cursor, rowbuf.ptr, rowbuf.len, &error_buf, error_buf.len);
+            if (step < 0) {
+                if (pending.items.len > 0) emitRaw(pending.items);
+                if (!sqlOutputOk()) return false;
+                std.debug.print("sql: {s}\n", .{std.mem.sliceTo(&error_buf, 0)});
+                ok = false;
+                break;
+            }
+            if (step == 0) break;
+            const row_len = std.mem.indexOfScalar(u8, rowbuf, 0) orelse rowbuf.len;
+            const row = rowbuf[0..row_len];
+            if (lines or is_explain) {
+                pending.appendSlice(allocator, row) catch {
+                    ok = false;
+                    break;
+                };
+                pending.append(allocator, '\n') catch {
+                    ok = false;
+                    break;
+                };
+            } else {
+                if (!first) pending.append(allocator, ',') catch {
+                    ok = false;
+                    break;
+                };
+                first = false;
+                pending.appendSlice(allocator, row) catch {
+                    ok = false;
+                    break;
+                };
+            }
+            if (emitted == 0 or pending.items.len >= 64 * 1024) {
+                if (!lines and !is_explain and !prefix_written) {
+                    emitRaw("[");
+                    prefix_written = true;
+                }
+                emitRaw(pending.items);
+                pending.clearRetainingCapacity();
+                if (!sqlOutputOk()) return false;
+            }
+            emitted += 1;
+            if (is_explain) break;
+        }
+        if (ok) {
+            if (!lines and !is_explain and !prefix_written) {
+                emitRaw("[");
+                prefix_written = true;
+            }
+            if (pending.items.len > 0) emitRaw(pending.items);
+            if (!lines and !is_explain) emitRaw("]\n");
+        } else if (prefix_written and !lines and !is_explain) {
+            // Keep already-streamed rows as a valid JSON array even when a
+            // later row fails to evaluate.  The non-zero exit status still
+            // signals that the result is incomplete.
+            emitRaw("]\n");
+        }
+        if (!sqlOutputOk()) return false;
+        if (cancelled) {
+            std.debug.print("sql: cancelled by consumer after {d} row(s)\n", .{emitted});
+            return false;
+        }
+        return ok;
+    }
+    if (attaches.items.len > 0) {
+        std.debug.print("sql: --attach requires a readable primary file or Store directory\n", .{});
+        return false;
+    }
+    if (evidence) {
+        std.debug.print("sql: --evidence requires a single-file Holobundle primary source\n", .{});
+        return false;
+    }
+    if (memory_limit != null or temp_dir != null) {
+        std.debug.print("sql: --memory-limit/--temp-dir require a single-file primary source\n", .{});
+        return false;
+    }
+    if (hash_memory_limit != null) {
+        std.debug.print("sql: --hash-memory-limit requires a single-file primary source\n", .{});
+        return false;
+    }
+    if (zim_driver_path != null) {
+        std.debug.print("sql: --zim-driver requires a .zim primary source\n", .{});
+        return false;
+    }
     const store = holo_store_open(dir.ptr, &error_buf, error_buf.len);
     if (store == null) {
         std.debug.print("sql: {s}\n", .{std.mem.sliceTo(&error_buf, 0)});
@@ -1951,6 +2596,28 @@ fn cmdSql(items: [][:0]const u8) bool {
         }
     }
     defer if (tables) |t| holo_sql_tables_free(t);
+    // Legacy Store SQL EXPLAIN has a single plan object, not a row cursor.
+    // Run the normal planner/executor, then apply the abort boundary.
+    if (legacySqlStartsWithExplain(statement.?)) {
+        const out = allocator.alloc(u8, 1024 * 1024) catch return false;
+        defer allocator.free(out);
+        if (holo_sql_run_with_tables(store, tables, statement.?.ptr, out.ptr, out.len, &error_buf, error_buf.len) != 0) {
+            std.debug.print("sql: {s}\n", .{std.mem.sliceTo(&error_buf, 0)});
+            return false;
+        }
+        if (abort_after) |max_rows| {
+            if (max_rows == 0) {
+                std.debug.print("sql: cancelled by consumer after 0 row(s)\n", .{});
+                return false;
+            }
+        }
+        emitRaw(std.mem.sliceTo(out, 0));
+        if (!sqlOutputOk()) return false;
+        if (holo_store_last_query_status(store) == 1) {
+            std.debug.print("sql: degraded: {s}\n", .{std.mem.sliceTo(holo_store_last_query_reason(store), 0)});
+        }
+        return true;
+    }
     if (lines) {
         const cursor = holo_sql_cursor_open(store, tables, statement.?.ptr, &error_buf, error_buf.len);
         if (cursor == null) {
@@ -1963,7 +2630,15 @@ fn cmdSql(items: [][:0]const u8) bool {
         // minute, while the memory bound stays at 64 KiB.
         var pending: std.ArrayList(u8) = .empty;
         defer pending.deinit(allocator);
+        var emitted: usize = 0;
+        var cancelled = false;
         while (true) {
+            if (abort_after) |max_rows| {
+                if (emitted >= max_rows) {
+                    cancelled = true;
+                    break;
+                }
+            }
             const step = holo_sql_cursor_next(cursor, &row, row.len, &error_buf, error_buf.len);
             if (step < 0) {
                 std.debug.print("sql: {s}\n", .{std.mem.sliceTo(&error_buf, 0)});
@@ -1975,11 +2650,92 @@ fn cmdSql(items: [][:0]const u8) bool {
             if (pending.items.len >= 64 * 1024) {
                 emitRaw(pending.items);
                 pending.clearRetainingCapacity();
+                if (!sqlOutputOk()) return false;
             }
+            emitted += 1;
         }
         if (pending.items.len > 0) {
             emitRaw(pending.items);
         }
+        if (!sqlOutputOk()) return false;
+        if (cancelled) {
+            std.debug.print("sql: cancelled by consumer after {d} row(s)\n", .{emitted});
+            return false;
+        }
+        if (holo_store_last_query_status(store) == 1) {
+            std.debug.print("sql: degraded: {s}\n", .{std.mem.sliceTo(holo_store_last_query_reason(store), 0)});
+        }
+        return true;
+    }
+    if (abort_after) |max_rows| {
+        const cursor = holo_sql_cursor_open(store, tables, statement.?.ptr, &error_buf, error_buf.len);
+        if (cursor == null) {
+            std.debug.print("sql: {s}\n", .{std.mem.sliceTo(&error_buf, 0)});
+            return false;
+        }
+        defer holo_sql_cursor_close(cursor);
+        var row: [64 * 1024]u8 = undefined;
+        var pending: std.ArrayList(u8) = .empty;
+        defer pending.deinit(allocator);
+        var prefix_written = false;
+        var first = true;
+        var emitted: usize = 0;
+        var cancelled = false;
+        var ok = true;
+        while (true) {
+            if (emitted >= max_rows) {
+                cancelled = true;
+                break;
+            }
+            const step = holo_sql_cursor_next(cursor, &row, row.len, &error_buf, error_buf.len);
+            if (step < 0) {
+                if (pending.items.len > 0) emitRaw(pending.items);
+                if (!sqlOutputOk()) return false;
+                std.debug.print("sql: {s}\n", .{std.mem.sliceTo(&error_buf, 0)});
+                ok = false;
+                break;
+            }
+            if (step == 0) break;
+            const row_len = std.mem.indexOfScalar(u8, &row, 0) orelse row.len;
+            if (!first) {
+                pending.append(allocator, ',') catch {
+                    ok = false;
+                    break;
+                };
+            }
+            first = false;
+            pending.appendSlice(allocator, row[0..row_len]) catch {
+                ok = false;
+                break;
+            };
+            if (emitted == 0 or pending.items.len >= 64 * 1024) {
+                if (!prefix_written) {
+                    emitRaw("[");
+                    prefix_written = true;
+                }
+                emitRaw(pending.items);
+                pending.clearRetainingCapacity();
+                if (!sqlOutputOk()) return false;
+            }
+            emitted += 1;
+        }
+        if (ok) {
+            if (!prefix_written) {
+                emitRaw("[");
+                prefix_written = true;
+            }
+            if (pending.items.len > 0) emitRaw(pending.items);
+            emitRaw("]\n");
+        } else if (prefix_written) {
+            if (pending.items.len > 0) emitRaw(pending.items);
+            emitRaw("]\n");
+        }
+        if (!sqlOutputOk()) return false;
+        if (cancelled) {
+            std.debug.print("sql: cancelled by consumer after {d} row(s)\n", .{emitted});
+            return false;
+        }
+        if (!ok) return false;
         if (holo_store_last_query_status(store) == 1) {
             std.debug.print("sql: degraded: {s}\n", .{std.mem.sliceTo(holo_store_last_query_reason(store), 0)});
         }
@@ -1992,6 +2748,7 @@ fn cmdSql(items: [][:0]const u8) bool {
         return false;
     }
     emitRaw(std.mem.sliceTo(out, 0));
+    if (!sqlOutputOk()) return false;
     if (holo_store_last_query_status(store) == 1) {
         std.debug.print("sql: degraded: {s}\n", .{std.mem.sliceTo(holo_store_last_query_reason(store), 0)});
     }

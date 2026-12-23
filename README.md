@@ -514,6 +514,545 @@ repair (conservative `pool_ref_mismatch`, no auto-repair).
 See `holotheca-spec/docs/history-v1.md`, `shared-pool-v1.md` and ADR-0019/0020.
 
 
+## Native read-only SQL on single files, CSV and ZIM
+
+`holotheca sql` detects a regular file path and runs the read-only `holo-query`
+engine directly against it (directories keep the existing Store SQL path and
+its `--units` / `--backend` options):
+
+The directory Store SQL path also supports grouped node/edge counts such as
+`SELECT type, COUNT(*) FROM nodes GROUP BY type`, and `ORDER BY` on the grouped
+column or `COUNT(*)` in ASC/DESC order (`SELECT type, COUNT(*) FROM nodes GROUP
+BY type ORDER BY COUNT(*) DESC`), with `LIMIT`/`OFFSET`.  The projected
+non-aggregate column must match the `GROUP BY` column.  Grouped queries also
+support `HAVING COUNT(*) <op> N` (or `COUNT(column)`) for `>`, `>=`, `<`, `<=`, `=`, and `!=`
+(or `<>`), plus `HAVING COUNT(*) BETWEEN N AND M` (inclusive) and
+`NOT BETWEEN N AND M`;
+`HAVING COUNT(*)` also works on a plain `SELECT COUNT(*) FROM nodes`
+aggregate.  Other aggregates and arbitrary expressions remain unsupported on
+this legacy path.
+
+```powershell
+holotheca sql data/bundles/shenbao.holobundle "SELECT COUNT(*) FROM articles"
+holotheca sql data/bundles/shenbao.holobundle --lines "SELECT article_id, year FROM articles LIMIT 10 OFFSET 20"
+holotheca sql data/bundles/shenbao.holobundle "SELECT year, COUNT(*) AS total FROM articles GROUP BY year ORDER BY year"
+holotheca sql data/bundles/shenbao.holobundle "SELECT a.year, COUNT(*) AS total FROM articles a JOIN issues b ON a.issue_id = b.issue_id GROUP BY a.year ORDER BY a.year"
+holotheca sql data/bundles/shenbao.holobundle "EXPLAIN SELECT article_id FROM articles WHERE article_id = 'sb-4902497-p001-a001'"
+holotheca sql data/tables/recipes/recipes.csv "SELECT 菜名, 时代 FROM recipes LIMIT 5"
+```
+
+Unified SQL JSON output is streamed.  If a row fails to evaluate before
+anything was emitted, stdout stays empty; if earlier rows were already
+streamed, the CLI closes them as a valid JSON array before exiting non-zero
+(the array is incomplete and stderr reports the error).  `--lines` output may
+similarly retain lines emitted before an error.  If writing stdout itself fails
+(for example the consumer closes the pipe early), SQL execution stops and
+releases its cursor, prints `sql: output write failed` on stderr, and exits
+non-zero; a partial pipe or file never reports success.  `--abort-after N` stops after
+N rows with a non-zero status and applies to unified-query sources (single
+files or a Store selected with `--store-unified`) as well as legacy Store SQL.
+Normal JSON output closes the array around the rows emitted before the stop,
+including legacy Store SQL; `--lines` flushes completed lines.  EXPLAIN counts
+as one row, and legacy `--lines EXPLAIN` prints the plan object.  `N = 0`
+emits no rows (an empty JSON array in normal mode and no JSONL lines with
+`--lines`).
+
+The prototype supports `WHERE` (comparisons, three-valued AND/OR/NOT, BETWEEN,
+IN, LIKE, IS NULL), scalar expressions/functions, COUNT/SUM/AVG/MIN/MAX with
+GROUP BY/HAVING, DISTINCT, ORDER BY (ASC/DESC, NULLS FIRST/LAST), LIMIT/OFFSET,
+one INNER equi hash JOIN, optional attached files (`--attach alias=path`), and
+EXPLAIN showing the real path (`catalog_row_count`, `hidx1`, `htxt1`,
+`full_scan`, `hash_join`).  A hash JOIN build or probe side (first pair and
+later-table build) with a single-table primary-key equality/`IN` list or full-text
+`MATCH`/`PHRASE`/`NEAR` filter uses native HIDX1/HTXT1 candidate rows when
+available (EXPLAIN appends the index kind and candidate count); otherwise it
+scans with residual filters.  `MATCH(col,'q')`, `PHRASE(col,'q')` and
+`NEAR(col,'q',k)` use the native `htxt1` token index when usable with an exact
+scan fallback; `CONTAINS(col,'text')` and `LIKE` are literal scans.
+Searched `CASE WHEN ... THEN ... [ELSE ...] END`, simple
+`CASE operand WHEN ... THEN ... [ELSE ...] END`, `IIF`/`IF`,
+`NULLIF`, and `CAST(expr AS INTEGER|TEXT|REAL|NUMERIC|BLOB)` are supported in
+expressions (lazy branch evaluation for CASE/IIF).
+SQL blob literals use `X'hex'` (even number of hexadecimal digits), e.g.
+`HEX(X'41E4B8AD')`.
+String/math helpers include `LOWER`/`UPPER` (ASCII case conversion),
+`REPLACE`, `INSTR`, `CEIL`/`CEILING`, `FLOOR`, `SQRT` and `POWER`/`POW`.
+`LEN(x)` is an alias of `LENGTH(x)`.
+`REPLICATE(str, n)` is an alias of `REPEAT(str, n)`.
+`ASCII(str)` is an alias of `UNICODE(str)` (first UTF-8 code point).
+`CHARINDEX(needle, haystack)` is the swapped-argument alias of `INSTR`.
+`MOD`, `CBRT`, `SIGN`, `EXP`, `LN`, `LOG2` and `LOG`/`LOG10` are also available.
+`PI()` and `E()` return mathematical constants as REAL values.
+`RANDOM()` returns a pseudo-random signed 64-bit INTEGER (not cryptographic).
+`ISNULL(x)` and `NOTNULL(x)` return 1/0 for null / non-null input.
+`NVL(x, y)` returns y when x is NULL, otherwise x.
+`NVL2(x, a, b)` returns a when x is non-NULL, otherwise b.
+`SQUARE(x)` returns x*x as REAL.
+`LIKELY(x)`, `UNLIKELY(x)` and `LIKELIHOOD(x,p)` are planner-hint
+compatibility functions returning x unchanged.
+Aggregates include `COUNT`, `SUM`, `TOTAL` (0.0 for no rows), `AVG`, `MIN`, `MAX` and
+`GROUP_CONCAT(expr[, sep])` (comma-separated by default, NULL inputs skipped;
+`DISTINCT` supported) and `JSON_GROUP_ARRAY(expr)` (compact JSON array text of
+input values in input order; NULL inputs become JSON null, `[]` when there are
+no rows; `DISTINCT` supported) and `JSON_GROUP_OBJECT(key, value)` (compact JSON object
+text in input order; NULL keys skipped, NULL values become JSON null, `{}` when
+empty; `DISTINCT` rejected).
+`SIN`, `COS`, `TAN`, `COT`, `SEC`, `CSC`, `SINH`, `COSH`, `TANH`, `ASINH`,
+`ACOSH`, `ATANH`, `ASIN`, `ACOS`, `ATAN`, `ATAN2(y,x)`, `HYPOT(x,y)`, `DEGREES` and `RADIANS` provide
+trigonometric, hyperbolic and angle conversion helpers.
+`TYPEOF(x)` reports the runtime value type (`null`, `integer`, `real`, `text`,
+`blob`).
+`TRUNC(x, digits)` / `TRUNCATE(x, digits)` truncate toward zero, with negative
+digits truncating left of the decimal point.
+`UNICODE(str)` returns the first UTF-8 code point and `CHAR(codepoint, ...)`
+encodes one or more Unicode code points back to text (invalid/surrogate code
+points or any NULL argument return NULL).
+`QUOTE(x)` returns an SQL-literal representation (`NULL`, numeric text,
+single-quoted text with doubled quotes, or `X'hex'` for blobs).
+`PRINTF(format, ...)` / `FORMAT(format, ...)` format text using
+`%s`/`%z`/`%w`/`%q`/`%Q`/`%d`/`%i`/`%u`/`%r`/`%f`/`%e`/`%E`/`%g`/`%G`/`%x`/`%X`/`%p`/`%o`/`%c`/`%n`/`%%`
+with `-`/`+`/space/`0`/`#` flags, numeric and `*` dynamic width/precision,
+comma thousands grouping (`%,d`, `%,u`, `%,f`) and SQLite's `!` flag for
+UTF-8 character-based string width/precision.  `%q` doubles single quotes;
+`%Q` doubles and wraps text as an SQL string literal; `%w` doubles double
+quotes.  `%#q` additionally emits `\u00xx` for C0 control bytes (1..31) and
+doubles backslashes; `%#Q` uses that escaping with a `unistr('...')` wrapper
+when a control byte is present.  NULL yields `(NULL)` for `%q`/`%w`, `NULL` for `%Q`, and empty for
+`%s`/`%z`.  String conversions honor width, `-` left alignment and precision
+(bytes by default; characters with `!`; zero-padding flags are ignored for
+strings); `%c` writes the first UTF-8 character of the value's text form
+(NULL or empty text yields one NUL byte), ignores string numeric flags, measures
+width in characters, and precision greater than one repeats that character.
+`%z` is SQLite's string conversion, not a `size_t` length modifier:
+`printf('%zu', 42)` renders the argument followed by literal `u` (`42u`).
+`%p` is uppercase hexadecimal (`%#p` adds the `0x` prefix, with zero-padding
+width applied to the digits as in SQLite); `%r` renders the integer with its
+English ordinal suffix (`1st`, `2nd`, `3rd`, `4th`, `11th`, `21st`) and honors
+sign/width/precision/zero flags; `%n` consumes an argument without output.
+Unrecognized conversions stop formatting and keep only the already-emitted
+prefix (a lone trailing `%` stays literal), matching SQLite.  A NULL format
+returns NULL.  Uppercase `%F`/`%!F` is not a SQLite conversion: like an
+unknown conversion it stops formatting and keeps only the already-emitted
+prefix (`%b` behaves the same in SQLite 3.54).  Numeric alternate-form-2
+(`%!f`/`%!e`/`%!E`/`%!g`/`%!G`)
+for finite floats forces an explicit decimal point with at least one
+fractional digit, trims trailing fractional zeros, normalizes negative zero,
+and composes with sign/width/zero-padding/comma grouping.  Its usual-precision
+results match SQLite; host C `printf` may differ at halfway-rounding ties,
+above 16 significant digits, or for huge fixed-form values where SQLite caps
+at 26 significant digits.  Binary `%b` and uppercase `%F` are not implemented (SQLite 3.54 also
+stops formatting at that conversion, which the engine now does).
+`SQLITE_VERSION()` returns the SQLite compatibility target string `3.54.0`
+and takes no arguments.
+`HEX(x)` returns uppercase hexadecimal of the value's text/byte representation
+(numeric arguments are converted to text first; NULL returns NULL).
+`UNHEX(hex)` decodes an even-length hexadecimal string into a BLOB (invalid or
+odd-length input is an error; NULL returns NULL).
+`ZEROBLOB(n)` returns a BLOB of n zero bytes.
+`RANDOMBLOB(n)` returns n pseudo-random bytes as a BLOB (not cryptographic;
+n<=0 returns an empty BLOB).
+`GREATEST(...)` / `LEAST(...)` return the maximum/minimum value using engine
+comparison; any NULL argument makes the result NULL.
+`MIN(a, b, ...)` / `MAX(a, b, ...)` with multiple arguments are scalar
+comparisons; with one argument they remain aggregates.
+`REPEAT(str, n)` repeats text n times (non-positive n yields an empty string).
+`CONCAT(a, ...)` concatenates one or more values as text (any NULL argument
+returns NULL).
+`CONCAT_WS(sep, a, ...)` joins non-NULL arguments with a separator (NULL
+arguments are skipped; a NULL separator returns NULL).
+`LPAD(str, len, pad)` / `RPAD(str, len, pad)` pad text to a UTF-8 character
+length on the left/right (longer strings truncate to the first len characters).
+`LEFT(str, n)` / `RIGHT(str, n)` return the first/last n UTF-8 characters.
+`SUBSTR(str, start, length)` follows SQLite semantics, including negative
+lengths returning characters preceding the start position.
+`SPACE(n)` returns n spaces and `REVERSE(str)` reverses UTF-8 characters by
+code point.
+`LENGTH`/`CHAR_LENGTH`/`CHARACTER_LENGTH` count UTF-8 characters (bytes for
+blob); `OCTET_LENGTH` always counts bytes.
+`ROUND(x, digits)` accepts negative digits (rounding left of the decimal point)
+and rounds half-way values away from zero.
+`TRIM`/`LTRIM`/`RTRIM` accept an optional UTF-8 character-set string.
+`JSON_EXTRACT(json_text, path)` / `JSON_VALUE(json_text, path)` navigate JSON
+stored as TEXT: the path accepts an optional leading `$` followed by `.key`
+and `[index]` steps (negative indices count from the end; SQLite `$[#-1]` is
+also accepted and `$[#]` yields NULL), plus quoted bracket
+keys such as `["a.b"]` or dotted quoted keys such as `$."a.b"`.  Missing
+keys/indices return NULL, scalar values keep
+their SQL type (booleans become 0/1), nested arrays/objects return compact JSON
+TEXT, and invalid JSON/path or non-text inputs are explicit errors.  A final
+`.*` or `[*]` expands an object/array to a compact JSON array of its values.
+`JSON_TYPE(json_text[, path])` returns `null`/`true`/`false`/`integer`/`real`/`text`/
+`array`/`object` (PATH defaults to `$`; NULL for a missing path);
+`JSON_ARRAY_LENGTH(json_text[, path])`
+returns the array length, 0 for an existing non-array value, or NULL for a
+missing path.
+`JSON_VALID(json_text)` returns 1/0 for valid/invalid JSON and NULL for NULL.
+`JSON_ERROR_POSITION(json_text)` returns 0 for valid JSON, the 1-based
+character position of the first parse error for invalid JSON, and NULL for NULL.
+`JSON_KEYS(json_text[, path])` returns an object's keys as a compact JSON array
+in source order, or NULL for non-objects/missing paths.
+`JSON_ARRAY(a, ...)` and `JSON_OBJECT(key, value, ...)` build compact JSON
+TEXT; object keys must be TEXT and value pairs must be complete.
+`JSON_QUOTE(value)` emits a JSON string literal for text (with escaping), a
+number for numeric values, and the JSON text `null` for NULL; `JSON_UNQUOTE(text)` decodes one
+JSON string layer and returns other text unchanged.
+`JSON_PRETTY(json_text[, indent])` pretty-prints nested arrays/objects using the
+indent text (default four spaces); scalar values and empty containers stay compact.
+`JSON_PATCH(json_text, patch_json)` applies an RFC 7396-style merge patch
+(nested objects merge, a null member removes that member, non-object values
+replace the target) and returns compact JSON text.
+`JSON_REMOVE(json_text, path, ...)` removes object members/array elements
+from left to right; removing `$` yields NULL and missing paths are unchanged.
+`JSON_SET(json_text, path, value, ...)` inserts or replaces values,
+`JSON_INSERT` only adds missing paths and `JSON_REPLACE` only replaces existing
+paths (missing intermediate objects/arrays can be created for SET/INSERT;
+array index equal to length appends and a larger index is a no-op; `[#]` is
+the length position, so SET/INSERT append there and REPLACE leaves it
+unchanged).
+`JSON(json_text)` validates/minifies JSON and marks it as JSON, so nested
+objects/arrays passed to JSON_ARRAY/JSON_OBJECT/JSON_SET/etc. stay structured
+instead of becoming quoted strings; JSON_ARRAY/JSON_OBJECT,
+JSON_PATCH/JSON_INSERT/JSON_REPLACE/JSON_SET/JSON_REMOVE, JSON_GROUP_ARRAY/
+JSON_GROUP_OBJECT and object/array results of JSON_EXTRACT carry the same JSON
+marker (JSON_PRETTY returns plain TEXT).
+`LIKE`/`NOT LIKE` support optional `ESCAPE 'c'` (single UTF-8 character escape)
+for literal `%`/`_` matching; `ESCAPE ''` disables escaping (SQLite-compatible).
+`GLOB`/`NOT GLOB` provide case-sensitive wildcard matching with `*`, `?` and
+ASCII character classes (`[abc]`, `[a-z]`, `[^...]`).
+`||` concatenates text values (NULL propagates; non-text values convert to text).
+`IS [NOT] TRUE`, `IS [NOT] FALSE` and `IS [NOT] UNKNOWN` test three-valued
+truth (`NULL IS TRUE` is false, `NULL IS UNKNOWN` is true).
+`IS [NOT] DISTINCT FROM` provides null-safe equality/inequality.
+`--abort-after N` stops early with a non-zero exit after releasing the cursor.
+Only read-only single statements are accepted; output is a JSON array or JSONL
+with `--lines`.  See `holotheca-spec/docs/query-v1.md` for value/JSON rules and
+prototype limits.
+
+Add `--evidence` to wrap each row as `{"row": ..., "evidence": ...}` for a
+single-table, non-aggregated Holobundle query.  Evidence carries package/
+catalog identity, table, physical row index, primary key, raw-record SHA-256,
+actual access path/index and re-tokenized full-text byte ranges:
+
+```powershell
+holotheca sql data/bundles/shenbao.holobundle --evidence `
+  "SELECT article_id, year, headline, content FROM articles WHERE PHRASE(content, '康熙字典') LIMIT 1"
+holotheca sql data/bundles/shenbao.holobundle --lines --evidence `
+  "SELECT article_id, year, headline FROM articles WHERE article_id = 'sb-4902497-p001-a001'"
+```
+
+`CONTAINS`/`LIKE` remain literal scans and report no token ranges; JOIN,
+aggregation, EXPLAIN and virtual tables without an evidence hook reject
+`--evidence` for now.  Single-table ZIM queries expose virtual evidence
+through the optional driver (archive UUID/path/file size, object/relation ID,
+primary key, canonical row hash):
+
+```powershell
+holotheca sql sample.zim --zim-driver .\holotheca-zim-driver.dll --evidence `
+  "SELECT path, title, mime_type, object_id FROM zim_entries WHERE path = 'images/shared.png'"
+```
+
+CSV/TSV single-table queries also accept `--evidence`: source format
+`holo.csv.v1`/`holo.tsv.v1`, package id = base name, snapshot = SHA-256 of
+the whole file bytes, `row_index` = data-row index, `row_sha256` over the raw
+delimited row bytes (`row_hash_basis=raw_row_bytes`), and a stable
+`holo:delimited:<file_sha256>#row/<row_index>` object ID:
+
+```powershell
+holotheca sql data/tables/recipes/recipes.csv --evidence `
+  "SELECT 菜名, 时代 FROM recipes LIMIT 1"
+```
+
+### JSON / JSON Lines sources (prototype)
+
+`.json` files containing an array of objects (or one object) and
+`.jsonl`/`.ndjson` files containing one object per non-empty line can be
+queried directly or attached next to Holobundle/CSV/ZIM sources.  Columns are
+the union of object keys in first-seen order; null stays NULL, booleans and
+integers become INTEGER, strings become TEXT, and missing keys are NULL.
+Numbers with a fraction or exponent become REAL (IEEE-754 double; non-finite
+overflow is rejected); mixed INTEGER/REAL columns are declared REAL.  Nested
+arrays/objects are exposed as TEXT containing compact JSON (object key order
+preserved); such values round-trip through `json.loads`.  The file is loaded
+into memory with 512 MiB/4096-column/1 MiB-string prototype limits.  JSON/JSONL
+supports `--evidence` with whole-file SHA-256 snapshot, file path/size,
+`holo:json:<file_sha256>#row/<row_index>` object IDs, row index, and a
+canonical row-value hash:
+
+```powershell
+holotheca sql items.json "SELECT id, name FROM items WHERE active = 1 ORDER BY id"
+holotheca sql rows.jsonl --attach a=items.json `
+  "SELECT r.label, a.name FROM main.rows r JOIN a.items a ON r.id = a.id ORDER BY r.id"
+holotheca sql items.json --evidence "SELECT id, name FROM items WHERE id = 2"
+```
+
+### Unified Store directory source (prototype)
+
+A Store directory can join the unified read-only engine when it is attached to
+a file primary, or when it is the primary and at least one `--attach` is given
+(without attachments the existing Store SQL path is unchanged).  It exposes
+`nodes(id, type, <discovered props...>)` and `edges(src, label, dst, <discovered edge props...>)`:
+
+```powershell
+holotheca sql data/stores/shenbao-100 --attach z=data/stores/anchors `
+  "SELECT n.type, COUNT(*) AS n FROM main.nodes n JOIN main.edges e ON n.id = e.src GROUP BY n.type ORDER BY n.type"
+holotheca sql items.holobundle --attach s=data/stores/shenbao-100 `
+  "SELECT n.id, n.type FROM s.nodes n WHERE n.type = 'issue' ORDER BY n.id LIMIT 5"
+```
+
+`holotheca store-index <store-dir>` builds the derived indexes
+`index/props.jsonl` (node properties), `index/node_types.jsonl` (node types) and
+`index/edge_props.jsonl` (edge properties); the edge index
+`index/edges.idx` (v3) is built automatically when an unindexed writable Store
+is opened.  `holotheca store-stat <store-dir>` reports JSON with `nodes`,
+`edges`, `indexed` (node property index), `node_types_indexed`,
+`edge_indexed`, `edge_props_indexed`, `text_indexed` and `text_index_state`;
+the `*_indexed` fields only say whether the corresponding derived index is
+loaded, not how many entries it contains.
+
+Node property columns are the union of string/integer/real prop keys discovered
+at add time (sorted; collisions with `id`/`type` become `prop_<key>`; edge
+props use `src`/`label`/`dst` as additional reserved names).  A key with any
+string value is TEXT; otherwise any real value (alone or mixed with
+integers) makes it REAL; integer-only keys are INTEGER.  TEXT columns render
+integers as decimal text and reals as `%.17g`; REAL columns cast integer
+values to double.  Other JSON values or only-other keys are NULL/omitted.
+Edge props are exposed after the base `src,label,dst` columns using the same
+type/name rules and use the edge property index when present.  When the Store has a loaded
+property index (`index/props.jsonl`), equality on `nodes` prop columns uses
+`store_index`; `nodes.id` uses the Store id lookup,
+`nodes.type` uses `index/node_types.jsonl` when present (built by
+`store-index`; a writable non-lazy Store rebuilds a missing/stale/corrupt file
+on open, while read-only or lazy Stores scan), and
+`edges.src`/`edges.dst`/`edges.label` use the edge index when present
+(current edge index v3 includes the by-label order; older v1/v2 files are
+rebuilt).  Derived property/type/edge-property index loaders verify the source
+digest and sort out-of-order entry lines before binary-search use.  Edge
+property columns use `index/edge_props.jsonl` when present
+(built by `store-index`; a writable Store rebuilds a missing, stale or corrupt
+file on open, while read-only snapshots fall back to `full_scan`).  The probe is only used if the match set fits
+the executor's single-candidate buffer; otherwise it falls back to `full_scan`
+(EXPLAIN shows `access: "store_index"` with plan `Store index lookup on
+<table>.<column>`).  REAL columns use the property index's `r` entries, matching
+JSON REAL values and numerically equal JSON INTEGER values; a loaded index with
+no real entries (for example an older index) falls back to `full_scan` for such
+columns.  TEXT columns that contain real values still fall back to `full_scan`.
+When a
+Store text index covers the queried `nodes`
+property, `MATCH`/`PHRASE`/`NEAR` use it and report `access: "store_text"`
+(plan `Store text index <fn> predicate on <table>.<column>`); an unusable or
+other-property index falls back to scanning.  Rows otherwise scan through
+HoloStore's snapshot/lazy accessors.  Store `nodes`/`edges` support `--evidence` (formats
+`holo.store.nodes.v1`/`holo.store.edges.v1`; `nodes` snapshots use the
+`nodes.jsonl` SHA-256, `edges` snapshots use the `edges.jsonl` SHA-256 or the
+empty-byte hash when that file is absent; package_id remains keyed by the
+`nodes.jsonl` digest and edge object IDs use the edges digest).  This is
+separate from (and additive to) the existing Store directory SQL path.
+
+A Store directory remains on the existing SQL path by default.  Pass
+`--store-unified` to use the unified catalog with the Store directory as the
+primary and no attachment: tables are `nodes` and `edges` (or `main.*` when
+attachments are also supplied), enabling the same JOIN/GROUP BY/REAL/edge
+property/evidence behavior described here.  `--store-unified` requires a
+Store directory and cannot be combined with `--units` or `--backend`; the
+default legacy behavior is unchanged.
+
+### Bounded sorting and disk spill
+
+Unbounded `ORDER BY` (no `LIMIT`, no `DISTINCT`, including aggregated results)
+buffers at
+most `--memory-limit BYTES` of sort keys plus formatted rows (default 64 MiB).
+On overflow it writes sorted runs only inside the explicitly supplied
+`--temp-dir DIR` and k-way merges them; without `--temp-dir` the query fails
+clearly instead of growing without bound.  Temporary run files are deleted on
+completion, error or `--abort-after` (a hard process kill may leave
+`holosort-*.tmp` files in that directory).  When more than 128 runs are
+produced, bounded multi-pass merges combine them into larger runs first, so
+the final merge never opens more than 128 files:
+
+```powershell
+holotheca sql data/bundles/shenbao.holobundle --memory-limit 1048576 --temp-dir .\sort-tmp `
+  "SELECT article_id, year, headline FROM articles WHERE year = 1948 ORDER BY article_id DESC"
+
+# top-N (ORDER BY ... LIMIT) stays in memory without needing a temp dir
+holotheca sql data/bundles/shenbao.holobundle --memory-limit 1048576 `
+  "SELECT article_id FROM articles WHERE year = 1948 ORDER BY article_id DESC LIMIT 3"
+```
+
+`--memory-limit` and `--temp-dir` also work for CSV/TSV unbounded `ORDER BY`.
+
+For measurement, set `HOLO_SQL_IO_STATS=1` (any non-empty value) when running
+`holotheca sql`.  On query completion a single JSON line is written to stderr:
+`{"io_stats":{"blocks_loaded":N,"cache_hits":N,"block_header_bytes":N,"stored_payload_bytes":N,"raw_block_bytes":N,"raw_blocks":N,"compressed_blocks":N}}`.
+Counts are process-wide bundle-block cache misses/successful decompressions
+(plus cache hits separately); `raw_block_bytes` is the uncompressed block
+volume and `stored_payload_bytes` the compressed payload read, excluding the
+24-byte block header counted in `block_header_bytes`.  The variable has no
+effect on stdout or when unset; unsupported/non-bundle queries report zero.
+Aggregated non-`DISTINCT` `ORDER BY` uses the same bounded sorter; small
+top-N windows stay in memory, while windows larger than
+`max(4096, memory_limit/128)` estimated rows fall back to the external sorter.
+`DISTINCT` ordering without a temp directory remains in-memory, and typed
+batches are unavailable for externally sorted or spilled results.
+`SELECT DISTINCT` without evidence (aggregated or non-aggregated) uses the
+bounded external sorter and adjacent deduplication when `--temp-dir` is
+supplied.  For an aggregated `SELECT DISTINCT`, only result ordering and
+deduplication are external; the GROUP BY hash state remains in memory.  Without
+`ORDER BY`, output is sorted by projected values; with `ORDER BY` resolving to
+projected output columns, requested order keys are primary and projected values
+are tie-breakers.  `LIMIT`/`OFFSET` apply after deduplication.
+
+`--hash-memory-limit BYTES` (default 256 MiB) bounds in-memory GROUP BY hash
+records, DISTINCT deduplication keys, JOIN hash-build entries (two-table and
+third-table build sides), and each aggregate function's internal DISTINCT set
+(e.g. `COUNT(DISTINCT col)`; bounded per set by the same value).  Without a
+spill directory, overflow is reported as a clear resource-budget error:
+
+```powershell
+holotheca sql items.json --hash-memory-limit 1 `
+  "SELECT id, COUNT(*) AS n FROM items GROUP BY id"
+# sql: GROUP BY hash state exceeded --hash-memory-limit (...)
+```
+
+Supplying **both** `--hash-memory-limit BYTES` and `--temp-dir DIR` enables
+partitioned GROUP BY spill.  Input rows are evaluated once and recorded with
+their runtime types; the first pass still accumulates groups in memory.  On
+overflow the partial groups are discarded and the recorded rows are replayed
+one hash partition at a time, splitting a partition again when it still does
+not fit.  This covers `GROUP BY` on bundle, CSV/TSV, JSON/JSONL and joined
+inputs, including `HAVING`, `COUNT/SUM/AVG/MIN/MAX`, `GROUP_CONCAT`, and
+`DISTINCT` inside an aggregate.  Aggregate-internal DISTINCT sets remain in
+memory; `SELECT DISTINCT` over grouped output disables the GROUP BY spill path.
+The first JOIN build spill also applies to grouped queries and cooperates with
+the GROUP BY spill under the shared hash budget (group state drops to its spool
+when a JOIN partition needs room; finished join state is released before group
+partition replay).  It covers the first JOIN stage of two- to four-table INNER
+queries; explicit `--hash-memory-limit` also enables third-table chunk replay
+(and, with the same limit, fourth-table chunk replay; see below), while
+`--evidence` joins still keep their build in memory.
+Completed groups go through the bounded external sorter even without
+`ORDER BY`, so spilled results are JSON-only (`--lines`/normal output; typed
+batches are unavailable) and order without `ORDER BY` is unspecified.  A
+budget too small for even one group is an explicit error.  Temporary
+`hologrp-*.tmp` (and `holosort-*.tmp` when the result sorter spills) files are
+deleted on completion, error or cancellation; a hard kill can leave them:
+
+```powershell
+holotheca sql data/bundles/shenbao.holobundle --hash-memory-limit 65536 --temp-dir .\spill `
+  "SELECT year, COUNT(*) AS total FROM articles GROUP BY year ORDER BY year"
+```
+
+Supplying **both** options also enables partitioned build/probe spill for the
+first two-table JOIN stage of a two- to four-table INNER JOIN without
+`--evidence` (aggregated or not).  The smaller build
+side is first tried in memory while its `(hash,row_index)` pairs are recorded;
+on overflow the partial table is discarded, build row indices are partitioned
+by join-key hash, probe candidate row indices are routed to the matching
+partitions, and a pair that still does not fit is split again by deeper hash
+bits (up to 12 splits).  If a partition cannot be separated further (one child
+gets all remaining build rows, or the split-depth limit is reached), it is
+processed in bounded build chunks: one hash table is filled as far as the
+budget allows, the probe partition is scanned for that chunk, then the table
+is cleared and the next chunk continues from the recorded build rows (re-reading
+the probe partition each time).  Skewed keys with many equal-key build rows
+therefore still complete when at least one build row fits.  A grouped JOIN can
+use both spills together under the shared budget.  Original table rows
+remain the only row data; only row indices and hashes are written to
+`holsonj-*.tmp`.  A budget too small for one build row fails explicitly.  Files
+are removed on completion, error or cancellation.  A
+spilled join without `ORDER BY` has unspecified row order; `ORDER BY` and
+`SELECT DISTINCT` result spilling compose on top.  For three-/four-table joins
+the first JOIN stage can spill as above; additionally, when an explicit
+`--hash-memory-limit` is set (with or without `--temp-dir`), the third table's
+build is processed in bounded chunks: after
+one chunk's probe stream ends, the chunk hash is cleared, the first JOIN is
+rebuilt, and the third-table chunk continues from the next build row.  The
+fourth table's build uses the same bounded-chunk mechanism; each fourth-table
+chunk replays the entire third-table pipeline from its first chunk, so its cost
+is the product of the chunk counts.  `--evidence` joins must still fit in
+memory.  Both third- and fourth-table chunk replay can follow a spilled first
+JOIN: when a tail chunk exhausts the first-pair stream, the executor discards
+the first-pair spill partitions and rebuilds that JOIN from its source tables,
+so spill work repeats per tail chunk.  `--evidence` joins require all hash
+builds to fit.  `GROUP BY` queries can combine tail-table chunk replay with
+partitioned GROUP BY spill when `--temp-dir` is supplied; group state and tail
+chunks share the same budget.
+
+```powershell
+holotheca sql data/bundles/shenbao.holobundle --temp-dir .\spill --hash-memory-limit 1048576 `
+  "SELECT a.article_id, a.year, b.issue_id FROM articles a JOIN issues b ON a.issue_id = b.issue_id WHERE a.article_id = 'sb-4902497-p001-a001'"
+```
+
+Optional prototypes outside the base CLI: the pure-C ZIM v5/v6 reader
+(standalone `holotheca-zim` and optional dynamic driver
+`holotheca-zim-driver.dll`; see `holotheca-driver-zim/README.md`) and
+`holotheca-duckdb` (DuckDB C API streaming table function; see
+`holotheca-query-duckdb/README.md`).  Neither is linked into `holotheca.exe`.
+
+When the ZIM dynamic driver is installed beside `holotheca` (or passed via
+`--zim-driver PATH`), a `.zim` or split `.zimaa` primary source works through
+the unified SQL entry point and exposes `zim_entries`, `zim_links` and
+`zim_image_refs`:
+
+```powershell
+holotheca sql sample.zim "SELECT path, title, mime_type, size_bytes FROM zim_entries WHERE mime_type = 'image/png' LIMIT 100"
+holotheca sql sample.zim --zim-driver .\holotheca-zim-driver.dll `
+  "SELECT image_path, source_path FROM zim_image_refs ORDER BY source_path"
+```
+
+Split ZIM archives with official `sample.zimaa`, `sample.zimab`, ... part
+names can be opened by passing either the logical `sample.zim` path (when no
+regular single-file `sample.zim` exists) or the first part `sample.zimaa`.
+The CLI routes both forms to the optional driver; split archives work as
+primary or attached sources.  Manifest hashing and evidence `file_size` cover
+the concatenated archive, while evidence `file_path` names the first actual
+part; missing middle or empty parts are explicit errors.
+
+With a ZIM driver built with the optional adapter setter, `--zim-search QUERY`
+registers a materialized `zim_search(rank, score, path, title, snippet,
+entry_index)` table for each ZIM source; `--zim-xapian-adapter PATH` selects the
+user-supplied GPL-isolated adapter (or set `HOLOTHECA_ZIM_XAPIAN_ADAPTER`) and
+`--zim-search-limit N` bounds hits (default 20, maximum 10000).
+`--zim-search-offset N` skips the first N adapter hits (default 0); the sum
+`offset + limit` must be at most 10000, and `rank` remains the absolute 1-based
+adapter rank (`offset+1` onward for the materialized page).  No adapter is
+loaded and no search table is registered without `--zim-search`.  `entry_index`
+is NULL for paths not found in the archive.  With `--evidence`, rows whose path
+resolves to a ZIM entry carry `source.format="holo.zim.search.v1"`, the archive
+UUID/path/size, the entry's `holo:zim:...` object ID and a `path` primary key;
+an unresolved ghost hit is rejected.  `score` is adapter relevance, not
+provenance:
+
+```powershell
+holotheca sql sample.zim --zim-driver .\holotheca-zim-driver.dll `
+  --zim-xapian-adapter .\mock_adapter.dll --zim-search alpha --zim-search-limit 20 `
+  "SELECT s.rank, s.score, s.path, e.mime_type
+   FROM zim_search s JOIN zim_entries e ON s.path = e.path ORDER BY s.rank"
+```
+
+ZIM files can be a primary source or an attached secondary source (several
+ZIM files with distinct aliases are allowed), and the ZIM primary can have
+other attachments:
+
+```powershell
+holotheca sql links.csv --attach z=sample.zim --zim-driver .\holotheca-zim-driver.dll `
+  "SELECT m.label, z.title FROM main.links m JOIN z.zim_entries z ON m.path = z.path"
+holotheca sql sample.zim --attach b=links.csv --zim-driver .\holotheca-zim-driver.dll `
+  "SELECT z.path AS zim_path, b.label FROM main.zim_entries z JOIN b.links b ON z.path = b.path"
+```
+
+The library is loaded only when at least one source is `.zim`/`.zimaa`; if it is
+absent the CLI fails with an explicit installation hint.  The engine allows
+up to three JOINs (four tables) per statement; five-or-more-table joins are
+rejected.  `--evidence` accepts single-table Holobundle, CSV/TSV, JSON/JSONL,
+Store `nodes`/`edges` and evidence-capable ZIM virtual tables, plus
+non-aggregated two-, three- or
+four-table INNER JOINs between them.  A JOIN envelope carries
+`query_shape: "inner_join"` and a `sides` array (FROM table order, two to four
+entries), where each side includes its full source row
+and the existing source-specific evidence object; JOIN evidence rejects
+DISTINCT and aggregation, and side full-text ranges are not reported.
+
+
 ## WP04: current-snapshot release (D19)
 
 `holotheca release ...` exports the pinned current snapshot of a history
