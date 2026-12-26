@@ -1053,6 +1053,50 @@ and the existing source-specific evidence object; JOIN evidence rejects
 DISTINCT and aggregation, and side full-text ranges are not reported.
 
 
+## `search text` and BM25 SQL
+
+`holotheca search text <bundle> --table T --column C --query Q --rank bm25
+[--top K] [--evidence] [--all-terms] [--lines]` ranks one TEXT column of one
+Holobundle with corpus-level BM25 (`k1=1.2`, `b=0.75`, natural log).  The
+command builds the same `SELECT ..., BM25(column, 'query') AS score ...
+ORDER BY score DESC` statement as `holotheca sql`; it does not have a second
+ranking engine.  The default candidate set matches any query token
+(`MATCH_ANY`), `--all-terms` requires all tokens (`MATCH`), and `--top K`
+defaults to 10.  The default output is one JSON object
+`{"kind":"holo.search.text.v1","returned":N,"truncated":bool,"results":[...]}`;
+`--lines` emits one result per line.
+
+`--profile original|nfc|compat` selects the Unicode 16.0.0 analysis
+profile (`original` keeps legacy htxt1; `nfc` applies NFC; `compat` applies
+NFKC, full default case folding, then NFC).  New profiles compare complete
+token values (no 15-byte prefix), use the refined CJK/kana/Hangul single-token
+`unicode-words-v1` rules, return ranges in original UTF-8 bytes, and skip the
+legacy htxt1 index with an EXPLAIN diagnostic.  An unknown profile is usage
+exit 2.  `--evidence` adds `holo.query.evidence.v2`
+fields (analysis identity/digest, BM25 score and rank, hit total/truncated,
+hit kinds, integrity) while legacy SQL `--evidence` stays `v1`.  Errors use
+`holotheca: E_<CODE>: message` on stderr: usage 2, capability unavailable 3,
+source offline 4, no-token query 1, unsupported shape 2.  The default implementation
+computes statistics by a full scan at query time (`cache_hit:false`) and
+does not write the bundle.  See the repository tests
+`holotheca-components-base/tests/query_bm25_smoke.py` and
+`query_text_analysis_smoke.py`.  `holotheca sql` accepts the same additive
+`--text-profile original|nfc|compat` option for unified file queries.
+
+## Text search options
+
+`search text` accepts `--transform tradsimpl|t2s|s2t|s2tw|s2twp|s2hk --dict <compiled.tsv>` (plus `--profile` and the existing BM25 flags). Supply the appropriate local TSV file. The distribution includes only small examples. Missing resources exit 3 with `E_CAPABILITY_UNAVAILABLE`. Compilation keeps identity phrase rules as longest-match barriers, so context-sensitive phrases such as `皇后`, `乾隆`, `干燥`, `头发`, `后来`, `软件`, `鼠标` and `方便面` are disambiguated before single-character rules. Evidence keeps the original row/body and UTF-8 byte ranges and binds the selected table digest in `analysis.rules_digest`. `holotheca-dev/tools/search/regional_query.py` adds bounded query-time alternative-target branches from the raw OpenCC dictionaries; each merged result records the preferred/alternative source, dictionary line and equivalent query alongside primary results.
+
+`search text` also accepts `--max-rows N`, `--timeout-ms N`, and `--allow-partial`. Budget exhaustion, timeout, explicit cancellation (Ctrl+C/Break) and scan interruption fail closed by default (`E_INCOMPLETE`, nonzero, no stdout). Supplying `--allow-partial` is the only way to receive JSON with `partial:true` and `incomplete_reason:"max-rows"|"timeout"|"cancelled"`; `--allow-partial` is rejected with `--lines`. A true zero-hit query remains exit 0 with an empty `results` array and no partial marker.
+
+`search sources` accepts opt-in `--cache-dir <dir>`. One content-addressed cache file per participating source version stores the source's normalized document rows/tokens and is keyed by package, catalog SHA-256, whole-file content SHA-256 (`content_sha256`), file size, table, column, key, text profile and dictionary digest (never by mutable path alone). Snapshot IDs (`holo.sources.snapshot.v4`) bind the same content version and ordering revision, so same-catalog/same-size rewrites invalidate cache reuse and old page tokens; v3 tokens from prior builds (including prior exact-original ordering revisions) are rejected as stale. Interrupted partial results publish `snapshot_id:null` and never authorize a follow-up offset/token; diagnostics distinguish timeout, budget exhaustion, cancellation and incomplete source sets. Only completed sources participate in global statistics; interrupted/not-started sources are nonparticipating with explicit status/reason, and Ctrl+C/Ctrl+Break cooperatively cancels with fail-closed default or marked partial output under `--allow-partial`. Each source entry reports `"cache":"hit"|"miss"`; the top level reports `"cache_enabled":true`. Hits avoid reading/decompressing document rows while preserving global BM25 statistics, result order, fuzzy distances, pagination snapshot tokens and provenance; misses scan and atomically save with a SHA-256 trailer. Replaced sources miss only for the new version and the old page token remains stale; a different profile is a distinct entry; corrupt/truncated cache files are rejected as misses and recomputed. With `--timeout-ms` and `--allow-partial`, completed sources may be cached while an interrupted source is never published as complete; the next full query reuses completed sources and rescans only the interrupted source. Cache writes are opt-in and read-only queries/bundles are unchanged without the option.
+
+## Optional formal plugin paths and offline semantic capability
+
+The formal commands `search synonyms`, `search pinyin` and `search semantic` accept `--plugin-lock <lock>`. With the option they explicitly load and probe the ABI 4 lock, select the required capability, make a checked call, release the response/registry, and report a `plugin` object in the result. Missing/invalid/stale locks, wrong capability, probe/select/call failures fail closed with `E_PLUGIN_*`; they never silently fall back to native. Omitting the option leaves each native path unchanged. `search synonyms` also rejects non-default expansion limit flags in plugin mode rather than ignoring them. `search pinyin` plugin mode currently supports `--input pinyin --tone strict`.
+
+See [the optional search tools](https://github.com/Holotheca/holotheca-dev/tree/v0.4.0/tools/search) for the offline semantic workflow. `build_semantic_index.py` (explicit, resumable, source/model/config/cache bound, atomic cache writes), `query_semantic_offline.py` (read-only query encoding + channel/evidence verification against the source bundle SHA-256/table/column/key) and `product_hybrid_query.py` (real BM25 lexical ranks from `search text` fused with actual semantic RRF; no hand-filled ranks). Python 3.12, ONNX Runtime 1.20.1 CPU, tokenizers 0.21.4, NumPy 2.2.6 and the fixed local model/tokenizer are required only for those scripts; default native queries and installation continue without them.
+
 ## WP04: current-snapshot release (D19)
 
 `holotheca release ...` exports the pinned current snapshot of a history

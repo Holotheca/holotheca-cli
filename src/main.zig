@@ -61,6 +61,56 @@ extern fn fread(ptr: [*]u8, size: usize, count: usize, stream: ?*anyopaque) usiz
 extern fn fclose(stream: ?*anyopaque) c_int;
 extern fn holo_bundle_io_stats_begin() c_int;
 extern fn holo_bundle_io_stats_end() void;
+extern fn holo_sources_search_json(manifest_path: [*:0]const u8, query: [*:0]const u8,
+    text_profile: c_int, tradsimpl_dict: ?[*:0]const u8, fuzzy_threshold: c_int,
+    top_k: c_int, offset: c_int, page_token: ?[*:0]const u8, allow_partial: c_int,
+    group_by_content: c_int, max_handles: c_int, max_steps: c_longlong,
+    timeout_ms: c_longlong, out_json: *?[*:0]u8, error_out: [*]u8, error_len: usize) c_int;
+extern fn holo_sources_search_cached_json(manifest_path: [*:0]const u8, query: [*:0]const u8,
+    text_profile: c_int, tradsimpl_dict: ?[*:0]const u8, fuzzy_threshold: c_int,
+    top_k: c_int, offset: c_int, page_token: ?[*:0]const u8, allow_partial: c_int,
+    group_by_content: c_int, max_handles: c_int, max_steps: c_longlong,
+    timeout_ms: c_longlong, cache_dir: ?[*:0]const u8,
+    out_json: *?[*:0]u8, error_out: [*]u8, error_len: usize) c_int;
+extern fn holo_sources_free(p: ?[*:0]u8) void;
+const SourcesCancelFn = *const fn (?*anyopaque) callconv(.c) c_int;
+extern fn holo_sources_set_cancel_callback(cb: ?SourcesCancelFn, ctx: ?*anyopaque) void;
+extern fn holo_synonyms_search_json(bundle_path: [*:0]const u8, table: [*:0]const u8,
+    column: [*:0]const u8, query: [*:0]const u8, dict_path: [*:0]const u8, domain: [*:0]const u8,
+    profile: c_int, all_terms: c_int, max_per_term: c_int, max_total: c_int, top_k: c_int,
+    out_json: *?[*:0]u8, error_out: [*]u8, error_len: usize) c_int;
+extern fn holo_synonyms_free(p: ?[*:0]u8) void;
+extern fn holo_pinyin_search_json(bundle_path: [*:0]const u8, table: [*:0]const u8,
+    column: [*:0]const u8, query: [*:0]const u8, table_path: [*:0]const u8,
+    input_mode: [*:0]const u8, tone_mode: [*:0]const u8, top_k: c_int,
+    out_json: *?[*:0]u8, error_out: [*]u8, error_len: usize) c_int;
+extern fn holo_pinyin_free(p: ?[*:0]u8) void;
+extern fn holo_pinyin_terms_search_json(bundle_path: [*:0]const u8, table: [*:0]const u8,
+    column: [*:0]const u8, query: [*:0]const u8, terms: [*]const u8, terms_len: usize,
+    top_k: c_int, out_json: *?[*:0]u8, error_out: [*]u8, error_len: usize) c_int;
+extern fn holo_pinyin_plugin_search_json(bundle_path: [*:0]const u8, table: [*:0]const u8,
+    column: [*:0]const u8, query: [*:0]const u8, table_path: [*:0]const u8,
+    input_mode: [*:0]const u8, tone_mode: [*:0]const u8,
+    plugin_terms: [*]const u8, plugin_terms_len: usize, top_k: c_int,
+    out_json: *?[*:0]u8, error_out: [*]u8, error_len: usize) c_int;
+extern fn holo_synonyms_terms_search_json(bundle_path: [*:0]const u8, table: [*:0]const u8,
+    column: [*:0]const u8, query: [*:0]const u8, domain: [*:0]const u8,
+    terms: [*]const u8, terms_len: usize, profile: c_int, all_terms: c_int, detailed: c_int, table_sha256: [*:0]const u8, top_k: c_int,
+    out_json: *?[*:0]u8, error_out: [*]u8, error_len: usize) c_int;
+extern fn holo_synonym_normalize_utf8(in: [*]const u8, len: usize, profile: c_int,
+    out: *?[*]u8, out_len: *usize, error_out: [*]u8, error_len: usize) c_int;
+extern fn holo_synonym_normalize_tsv(in: [*]const u8, len: usize, profile: c_int,
+    out: *?[*]u8, out_len: *usize, error_out: [*]u8, error_len: usize) c_int;
+extern fn holo_synonym_bytes_free(p: ?*anyopaque) void;
+const HoloSemanticCosineFn = *const fn ([*]const f64, [*]const f64, c_int, ?*anyopaque) callconv(.c) f64;
+extern fn holo_semantic_search_json(index_path: [*:0]const u8, query_vec: [*:0]const u8,
+    channel: [*:0]const u8, top_k: c_int, offset: c_int, k_const: c_int,
+    allow_lexical_fallback: c_int, out_json: *?[*:0]u8, error_out: [*]u8, error_len: usize) c_int;
+extern fn holo_semantic_search_plugin_json(index_path: [*:0]const u8, query_vec: [*:0]const u8,
+    channel: [*:0]const u8, top_k: c_int, offset: c_int, k_const: c_int,
+    allow_lexical_fallback: c_int, cosine_fn: HoloSemanticCosineFn, cosine_ctx: ?*anyopaque,
+    out_json: *?[*:0]u8, error_out: [*]u8, error_len: usize) c_int;
+extern fn holo_semantic_free(p: ?[*:0]u8) void;
 
 const SEEK_SET: c_int = 0;
 const SEEK_END: c_int = 2;
@@ -225,14 +275,24 @@ extern fn holo_query_open(catalog: ?*anyopaque, sql: [*:0]const u8, error_out: [
 extern fn holo_query_next(cursor: ?*anyopaque, out: [*]u8, out_cap: usize, error_out: [*]u8, error_len: usize) c_int;
 extern fn holo_query_close(cursor: ?*anyopaque) void;
 extern fn holo_query_is_explain(cursor: ?*anyopaque) c_int;
+extern fn holo_query_rows_scanned(cursor: ?*anyopaque) usize;
+extern fn holo_query_scan_budget_hit(cursor: ?*anyopaque) c_int;
 extern fn holo_query_open_ex(catalog: ?*anyopaque, sql: [*:0]const u8, flags: c_uint, error_out: [*]u8, error_len: usize) ?*anyopaque;
 const QueryOptions = extern struct {
     flags: c_uint,
     memory_limit_bytes: usize,
     temp_dir: ?[*:0]const u8,
     hash_memory_limit_bytes: usize,
+    text_profile: c_int,
+    tradsimpl_dict: ?[*:0]const u8,
+};
+const QueryOptionsV2 = extern struct {
+    base: QueryOptions,
+    struct_size: usize,
+    max_scan_rows: usize,
 };
 extern fn holo_query_open_options(catalog: ?*anyopaque, sql: [*:0]const u8, options: *const QueryOptions, error_out: [*]u8, error_len: usize) ?*anyopaque;
+extern fn holo_query_open_options_v2(catalog: ?*anyopaque, sql: [*:0]const u8, options: *const QueryOptionsV2, error_out: [*]u8, error_len: usize) ?*anyopaque;
 extern fn holo_query_catalog_add_virtual(catalog: ?*anyopaque, alias: ?[*:0]const u8, definition: *const anyopaque, error_out: [*]u8, error_len: usize) c_int;
 extern fn holo_query_path_kind(path: [*:0]const u8) c_int;
 
@@ -2120,6 +2180,838 @@ fn cmdAlign(items: [][:0]const u8) bool {
     emitRaw(text);
     return true;
 }
+fn searchFail(code: []const u8, msg: []const u8, exit_code: u8) noreturn {
+    std.debug.print("holotheca: {s}: {s}\n", .{ code, msg });
+    std.process.exit(exit_code);
+}
+
+fn searchAppendSqlIdent(list: *std.ArrayList(u8), allocator: std.mem.Allocator, name: []const u8) bool {
+    list.append(allocator, '"') catch return false;
+    for (name) |c| {
+        if (c == '"') list.append(allocator, '"') catch return false;
+        list.append(allocator, c) catch return false;
+    }
+    list.append(allocator, '"') catch return false;
+    return true;
+}
+
+fn searchAppendSqlLiteral(list: *std.ArrayList(u8), allocator: std.mem.Allocator, text: []const u8) bool {
+    list.append(allocator, '\'') catch return false;
+    for (text) |c| {
+        if (c == '\'') list.append(allocator, '\'') catch return false;
+        list.append(allocator, c) catch return false;
+    }
+    list.append(allocator, '\'') catch return false;
+    return true;
+}
+
+const ProductPlugin = struct {
+    registry: ?*anyopaque,
+    selected: c_int,
+    cap: [64]u8,
+    lock_path: []const u8,
+
+    fn open(lock_path: []const u8, comptime capability: [:0]const u8) ?ProductPlugin {
+        const allocator = std.heap.page_allocator;
+        const registry = holo_registry_new() orelse {
+            std.debug.print("holotheca: E_PLUGIN_INIT: cannot allocate plugin registry\n", .{});
+            return null;
+        };
+        const lock_z = allocSentinel(allocator, lock_path) orelse {
+            holo_registry_free(registry);
+            std.debug.print("holotheca: E_PLUGIN_INIT: out of memory\n", .{});
+            return null;
+        };
+        defer allocator.free(lock_z);
+        var error_buf: [1024]u8 = undefined;
+        if (holo_registry_load_lock(registry, lock_z.ptr, &error_buf, error_buf.len) != 0) {
+            std.debug.print("holotheca: E_PLUGIN_LOAD: {s}\n", .{std.mem.sliceTo(&error_buf, 0)});
+            holo_registry_free(registry);
+            return null;
+        }
+        const count = holo_registry_count(registry);
+        if (count <= 0) {
+            std.debug.print("holotheca: E_PLUGIN_LOAD: lock contains no plugin: {s}\n", .{lock_path});
+            holo_registry_free(registry);
+            return null;
+        }
+        var pi: c_int = 0;
+        while (pi < count) : (pi += 1) {
+            if (holo_registry_probe(registry, pi, &error_buf, error_buf.len) != 0) {
+                std.debug.print("holotheca: E_PLUGIN_PROBE: index={d} {s}\n", .{ pi, std.mem.sliceTo(&error_buf, 0) });
+                holo_registry_free(registry);
+                return null;
+            }
+        }
+        var capbuf: [64]u8 = undefined;
+        @memset(&capbuf, 0);
+        if (capability.len >= capbuf.len) {
+            holo_registry_free(registry);
+            return null;
+        }
+        @memcpy(capbuf[0..capability.len], capability);
+        capbuf[capability.len] = 0;
+        const selected = holo_registry_select(registry, @ptrCast(&capbuf), &error_buf, error_buf.len);
+        if (selected < 0) {
+            std.debug.print("holotheca: E_PLUGIN_SELECT: {s}\n", .{std.mem.sliceTo(&error_buf, 0)});
+            holo_registry_free(registry);
+            return null;
+        }
+        var self: ProductPlugin = .{ .registry = registry, .selected = selected, .cap = undefined, .lock_path = lock_path };
+        @memset(&self.cap, 0);
+        @memcpy(self.cap[0..capability.len], capability);
+        self.cap[capability.len] = 0;
+        std.debug.print("holotheca: plugin-enabled {s} via {s} selected={d}\n", .{ capability, lock_path, selected });
+        return self;
+    }
+
+    fn close(self: *ProductPlugin) void {
+        if (self.registry) |r| holo_registry_free(r);
+        self.registry = null;
+    }
+
+    fn call(self: *ProductPlugin, comptime op: [:0]const u8, args: []const u8, out: *?[*]u8, out_len: *usize) bool {
+        var error_buf: [1024]u8 = undefined;
+        const rc = holo_registry_call_checked(self.registry, self.selected, op.ptr, @ptrCast(&self.cap),
+            if (args.len == 0) null else args.ptr, args.len, out, out_len, &error_buf, error_buf.len);
+        if (rc != 0) {
+            std.debug.print("holotheca: E_PLUGIN_CALL: op={s} rc={d}: {s}\n", .{ op, rc, std.mem.sliceTo(&error_buf, 0) });
+            return false;
+        }
+        return true;
+    }
+};
+
+var g_search_cancel: std.atomic.Value(bool) = .init(false);
+fn productSourcesCancel(_: ?*anyopaque) callconv(.c) c_int {
+    return if (g_search_cancel.load(.seq_cst)) 1 else 0;
+}
+fn searchCancelHandler(sig: c_int) callconv(.c) void {
+    _ = sig;
+    g_search_cancel.store(true, .seq_cst);
+}
+extern fn signal(sig: c_int, handler: ?*const fn (c_int) callconv(.c) void) ?*const fn (c_int) callconv(.c) void;
+extern fn GetTickCount64() u64;
+
+fn productReadFile(allocator: std.mem.Allocator, path: []const u8, max: usize) ?[]u8 {
+    const path_z = allocSentinel(allocator, path) orelse return null;
+    defer allocator.free(path_z);
+    const handle = holo_fopen(path_z.ptr, "rb") orelse return null;
+    defer _ = fclose(handle);
+    if (fseek(handle, 0, SEEK_END) != 0) return null;
+    const size = ftell(handle);
+    if (size < 0 or @as(usize, @intCast(size)) > max) return null;
+    if (fseek(handle, 0, SEEK_SET) != 0) return null;
+    const buf = allocator.alloc(u8, @intCast(size)) catch return null;
+    if (buf.len > 0 and fread(buf.ptr, 1, buf.len, handle) != buf.len) {
+        allocator.free(buf);
+        return null;
+    }
+    return buf;
+}
+
+fn productAppendFrame(list: *std.ArrayList(u8), allocator: std.mem.Allocator, bytes: []const u8) bool {
+    var lb: [4]u8 = undefined;
+    putU32(&lb, @intCast(bytes.len));
+    list.appendSlice(allocator, &lb) catch return false;
+    list.appendSlice(allocator, bytes) catch return false;
+    return true;
+}
+
+fn productBuildPluginArgs(allocator: std.mem.Allocator, query: []const u8, table_bytes: []const u8, domain: ?[]const u8) ?std.ArrayList(u8) {
+    var list: std.ArrayList(u8) = .empty;
+    if (!productAppendFrame(&list, allocator, query) or !productAppendFrame(&list, allocator, table_bytes) or
+        (domain != null and !productAppendFrame(&list, allocator, domain.?)))
+    {
+        list.deinit(allocator);
+        return null;
+    }
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(table_bytes, &digest, .{});
+    list.appendSlice(allocator, &digest) catch {
+        list.deinit(allocator);
+        return null;
+    };
+    return list;
+}
+
+const PluginCosineCtx = struct {
+    plugin: *ProductPlugin,
+};
+
+fn productCosineCallback(a: [*]const f64, b: [*]const f64, dim: c_int, raw_ctx: ?*anyopaque) callconv(.c) f64 {
+    const nan = std.math.nan(f64);
+    const raw = raw_ctx orelse return nan;
+    const ctx: *PluginCosineCtx = @ptrCast(@alignCast(raw));
+    if (dim <= 0 or dim > 4096) return nan;
+    const d: usize = @intCast(dim);
+    const allocator = std.heap.page_allocator;
+    const args = allocator.alloc(u8, 4 + 8 * d) catch return nan;
+    defer allocator.free(args);
+    std.mem.writeInt(u32, args[0..4], @intCast(d), .little);
+    var i: usize = 0;
+    while (i < d) : (i += 1) {
+        const af: f32 = @floatCast(a[i]);
+        const bf: f32 = @floatCast(b[i]);
+        std.mem.writeInt(u32, args[4 + 4 * i ..][0..4], @bitCast(af), .little);
+        std.mem.writeInt(u32, args[4 + 4 * d + 4 * i ..][0..4], @bitCast(bf), .little);
+    }
+    var out: ?[*]u8 = null;
+    var out_len: usize = 0;
+    if (!ctx.plugin.call("cosine", args, &out, &out_len)) return nan;
+    defer if (out) |p| holo_registry_free_response(p);
+    if (out == null or out_len != 8) {
+        std.debug.print("holotheca: E_PLUGIN_CALL: semantic cosine returned {d} bytes (want 8)\n", .{out_len});
+        return nan;
+    }
+    const v: f64 = @bitCast(std.mem.readInt(u64, out.?[0..8], .little));
+    if (!std.math.isFinite(v)) return nan;
+    return v;
+}
+
+fn cmdSearchSemantic(items: [][:0]const u8) void {
+    const allocator = std.heap.page_allocator;
+    var index: ?[]const u8 = null; var qvec: ?[]const u8 = null;
+    var plugin_lock: ?[]const u8 = null;
+    var channel: []const u8 = "semantic"; var top: usize = 10; var offset: usize = 0; var kconst: usize = 60; var allow_fb = false; var i: usize = 3;
+    while (i < items.len) : (i += 1) {
+        const arg = std.mem.span(items[i].ptr);
+        if (std.mem.eql(u8, arg, "--query-vector")) { if (i + 1 >= items.len) searchFail("E_USAGE", "--query-vector needs a value", 2); i += 1; qvec = std.mem.span(items[i].ptr); continue; }
+        if (std.mem.eql(u8, arg, "--channel")) { if (i + 1 >= items.len) searchFail("E_USAGE", "--channel needs semantic|lexical|hybrid", 2); i += 1; channel = std.mem.span(items[i].ptr); continue; }
+        if (std.mem.eql(u8, arg, "--top")) { if (i + 1 >= items.len) searchFail("E_USAGE", "--top needs a value", 2); i += 1; top = std.fmt.parseInt(usize, std.mem.span(items[i].ptr), 10) catch searchFail("E_USAGE", "invalid --top", 2); continue; }
+        if (std.mem.eql(u8, arg, "--offset")) { if (i + 1 >= items.len) searchFail("E_USAGE", "--offset needs a value", 2); i += 1; offset = std.fmt.parseInt(usize, std.mem.span(items[i].ptr), 10) catch searchFail("E_USAGE", "invalid --offset", 2); continue; }
+        if (std.mem.eql(u8, arg, "--k")) { if (i + 1 >= items.len) searchFail("E_USAGE", "--k needs a value", 2); i += 1; kconst = std.fmt.parseInt(usize, std.mem.span(items[i].ptr), 10) catch searchFail("E_USAGE", "invalid --k", 2); continue; }
+        if (std.mem.eql(u8, arg, "--allow-lexical-fallback")) { allow_fb = true; continue; }
+        if (std.mem.eql(u8, arg, "--plugin-lock")) { if (i + 1 >= items.len) searchFail("E_USAGE", "--plugin-lock needs a path", 2); i += 1; plugin_lock = std.mem.span(items[i].ptr); continue; }
+        if (std.mem.startsWith(u8, arg, "--")) searchFail("E_USAGE", "unsupported search semantic option", 2);
+        if (index == null) { index = arg; continue; }
+        searchFail("E_USAGE", "unexpected argument", 2);
+    }
+    if (index == null or qvec == null) searchFail("E_USAGE", "usage: holotheca search semantic <index.json> --query-vector x,y [--channel semantic|lexical|hybrid] [--top K] [--offset N] [--k 60] [--allow-lexical-fallback]", 2);
+    const iz = allocSentinel(allocator, index.?) orelse searchFail("E_INTERNAL", "out of memory", 1); defer allocator.free(iz);
+    const qz = allocSentinel(allocator, qvec.?) orelse searchFail("E_INTERNAL", "out of memory", 1); defer allocator.free(qz);
+    const cz = allocSentinel(allocator, channel) orelse searchFail("E_INTERNAL", "out of memory", 1); defer allocator.free(cz);
+    var errbuf: [1024]u8 = undefined; var out_json: ?[*:0]u8 = null;
+    var rc: c_int = 0;
+    var plugin_storage: ProductPlugin = undefined;
+    var plugin_active = false;
+    defer if (plugin_active) plugin_storage.close();
+    if (plugin_lock) |lock| {
+        plugin_storage = ProductPlugin.open(lock, "text_semantic.v1") orelse std.process.exit(5);
+        plugin_active = true;
+        var cos_ctx: PluginCosineCtx = .{ .plugin = &plugin_storage };
+        rc = holo_semantic_search_plugin_json(iz.ptr, qz.ptr, cz.ptr, @intCast(top), @intCast(offset), @intCast(kconst), if (allow_fb) 1 else 0, productCosineCallback, &cos_ctx, &out_json, &errbuf, errbuf.len);
+    } else {
+        rc = holo_semantic_search_json(iz.ptr, qz.ptr, cz.ptr, @intCast(top), @intCast(offset), @intCast(kconst), if (allow_fb) 1 else 0, &out_json, &errbuf, errbuf.len);
+    }
+    if (rc != 0) { std.debug.print("holotheca: E_SEMANTIC: {s}\n", .{std.mem.sliceTo(&errbuf, 0)}); std.process.exit(1); }
+    emitRaw(std.mem.span(out_json.?)); emitRaw("\n"); holo_semantic_free(out_json);
+    if (!sqlOutputOk()) std.process.exit(1);
+}
+
+fn cmdSearchPinyin(items: [][:0]const u8) void {
+    const allocator = std.heap.page_allocator;
+    var bundle: ?[]const u8 = null; var table: ?[]const u8 = null; var column: ?[]const u8 = null;
+    var query: ?[]const u8 = null; var ptable: ?[]const u8 = null;
+    var plugin_lock: ?[]const u8 = null;
+    var input_mode: []const u8 = "pinyin"; var tone_mode: []const u8 = "strict"; var top: usize = 10; var i: usize = 3;
+    while (i < items.len) : (i += 1) {
+        const arg = std.mem.span(items[i].ptr);
+        if (std.mem.eql(u8, arg, "--table")) { if (i + 1 >= items.len) searchFail("E_USAGE", "--table needs a value", 2); i += 1; table = std.mem.span(items[i].ptr); continue; }
+        if (std.mem.eql(u8, arg, "--column")) { if (i + 1 >= items.len) searchFail("E_USAGE", "--column needs a value", 2); i += 1; column = std.mem.span(items[i].ptr); continue; }
+        if (std.mem.eql(u8, arg, "--query")) { if (i + 1 >= items.len) searchFail("E_USAGE", "--query needs a value", 2); i += 1; query = std.mem.span(items[i].ptr); continue; }
+        if (std.mem.eql(u8, arg, "--pinyin-table")) { if (i + 1 >= items.len) searchFail("E_USAGE", "--pinyin-table needs a value", 2); i += 1; ptable = std.mem.span(items[i].ptr); continue; }
+        if (std.mem.eql(u8, arg, "--input")) { if (i + 1 >= items.len) searchFail("E_USAGE", "--input needs pinyin|latin", 2); i += 1; input_mode = std.mem.span(items[i].ptr); continue; }
+        if (std.mem.eql(u8, arg, "--tone")) { if (i + 1 >= items.len) searchFail("E_USAGE", "--tone needs strict|ignore", 2); i += 1; tone_mode = std.mem.span(items[i].ptr); continue; }
+        if (std.mem.eql(u8, arg, "--top")) { if (i + 1 >= items.len) searchFail("E_USAGE", "--top needs a value", 2); i += 1; top = std.fmt.parseInt(usize, std.mem.span(items[i].ptr), 10) catch searchFail("E_USAGE", "invalid --top", 2); continue; }
+        if (std.mem.eql(u8, arg, "--plugin-lock")) { if (i + 1 >= items.len) searchFail("E_USAGE", "--plugin-lock needs a path", 2); i += 1; plugin_lock = std.mem.span(items[i].ptr); continue; }
+        if (std.mem.startsWith(u8, arg, "--")) searchFail("E_USAGE", "unsupported search pinyin option", 2);
+        if (bundle == null) { bundle = arg; continue; }
+        searchFail("E_USAGE", "unexpected argument", 2);
+    }
+    if (bundle == null or table == null or column == null or query == null or ptable == null) searchFail("E_USAGE", "usage: holotheca search pinyin <bundle> --table T --column C --query Q --pinyin-table <tsv> [--input pinyin|latin] [--tone strict|ignore] [--top K]", 2);
+    const bz = allocSentinel(allocator, bundle.?) orelse searchFail("E_INTERNAL", "out of memory", 1); defer allocator.free(bz);
+    const tz = allocSentinel(allocator, table.?) orelse searchFail("E_INTERNAL", "out of memory", 1); defer allocator.free(tz);
+    const cz = allocSentinel(allocator, column.?) orelse searchFail("E_INTERNAL", "out of memory", 1); defer allocator.free(cz);
+    const qz = allocSentinel(allocator, query.?) orelse searchFail("E_INTERNAL", "out of memory", 1); defer allocator.free(qz);
+    const pz = allocSentinel(allocator, ptable.?) orelse searchFail("E_INTERNAL", "out of memory", 1); defer allocator.free(pz);
+    const iz = allocSentinel(allocator, input_mode) orelse searchFail("E_INTERNAL", "out of memory", 1); defer allocator.free(iz);
+    const tz2 = allocSentinel(allocator, tone_mode) orelse searchFail("E_INTERNAL", "out of memory", 1); defer allocator.free(tz2);
+    var errbuf: [1024]u8 = undefined; var out_json: ?[*:0]u8 = null;
+    var rc: c_int = 0;
+    if (plugin_lock) |lock| {
+        if (!std.mem.eql(u8, input_mode, "pinyin") or !std.mem.eql(u8, tone_mode, "strict"))
+            searchFail("E_UNSUPPORTED", "plugin pinyin lookup supports --input pinyin --tone strict only", 2);
+        var plugin_storage = ProductPlugin.open(lock, "text_pinyin.v1") orelse std.process.exit(5);
+        defer plugin_storage.close();
+        const table_bytes = productReadFile(allocator, ptable.?, 64 * 1024 * 1024) orelse searchFail("E_PINYIN", "cannot read pinyin table for plugin", 1);
+        defer allocator.free(table_bytes);
+        var args = productBuildPluginArgs(allocator, query.?, table_bytes, null) orelse searchFail("E_INTERNAL", "out of memory building pinyin plugin args", 1);
+        defer args.deinit(allocator);
+        var raw_out: ?[*]u8 = null;
+        var raw_len: usize = 0;
+        if (!plugin_storage.call("lookup", args.items, &raw_out, &raw_len)) std.process.exit(5);
+        defer if (raw_out) |p| holo_registry_free_response(p);
+        const raw = raw_out orelse searchFail("E_PLUGIN_RESPONSE", "pinyin plugin returned no response", 5);
+        if (raw_len < 4) searchFail("E_PLUGIN_RESPONSE", "pinyin plugin response is truncated", 5);
+        rc = holo_pinyin_plugin_search_json(bz.ptr, tz.ptr, cz.ptr, qz.ptr, pz.ptr, iz.ptr, tz2.ptr, raw, raw_len, @intCast(top), &out_json, &errbuf, errbuf.len);
+    } else {
+        rc = holo_pinyin_search_json(bz.ptr, tz.ptr, cz.ptr, qz.ptr, pz.ptr, iz.ptr, tz2.ptr, @intCast(top), &out_json, &errbuf, errbuf.len);
+    }
+    if (rc != 0) { std.debug.print("holotheca: E_PINYIN: {s}\n", .{std.mem.sliceTo(&errbuf, 0)}); std.process.exit(1); }
+    emitRaw(std.mem.span(out_json.?)); emitRaw("\n"); holo_pinyin_free(out_json);
+    if (!sqlOutputOk()) std.process.exit(1);
+}
+
+fn cmdSearchSynonyms(items: [][:0]const u8) void {
+    const allocator = std.heap.page_allocator;
+    var bundle: ?[]const u8 = null;
+    var table: ?[]const u8 = null;
+    var column: ?[]const u8 = null;
+    var query: ?[]const u8 = null;
+    var dict_path: ?[]const u8 = null;
+    var plugin_lock: ?[]const u8 = null;
+    var domain: []const u8 = "*";
+    var profile: []const u8 = "original";
+    var all_terms = false;
+    var max_per: usize = 16;
+    var max_total: usize = 64;
+    var top: usize = 10;
+    var i: usize = 3;
+    while (i < items.len) : (i += 1) {
+        const arg = std.mem.span(items[i].ptr);
+        if (std.mem.eql(u8, arg, "--table")) { if (i + 1 >= items.len) searchFail("E_USAGE", "--table needs a value", 2); i += 1; table = std.mem.span(items[i].ptr); continue; }
+        if (std.mem.eql(u8, arg, "--column")) { if (i + 1 >= items.len) searchFail("E_USAGE", "--column needs a value", 2); i += 1; column = std.mem.span(items[i].ptr); continue; }
+        if (std.mem.eql(u8, arg, "--query")) { if (i + 1 >= items.len) searchFail("E_USAGE", "--query needs a value", 2); i += 1; query = std.mem.span(items[i].ptr); continue; }
+        if (std.mem.eql(u8, arg, "--dict")) { if (i + 1 >= items.len) searchFail("E_USAGE", "--dict needs a value", 2); i += 1; dict_path = std.mem.span(items[i].ptr); continue; }
+        if (std.mem.eql(u8, arg, "--domain")) { if (i + 1 >= items.len) searchFail("E_USAGE", "--domain needs a value", 2); i += 1; domain = std.mem.span(items[i].ptr); continue; }
+        if (std.mem.eql(u8, arg, "--profile")) { if (i + 1 >= items.len) searchFail("E_USAGE", "--profile needs a value", 2); i += 1; profile = std.mem.span(items[i].ptr); continue; }
+        if (std.mem.eql(u8, arg, "--all-terms")) { all_terms = true; continue; }
+        if (std.mem.eql(u8, arg, "--max-expansions")) { if (i + 1 >= items.len) searchFail("E_USAGE", "--max-expansions needs a value", 2); i += 1; max_per = std.fmt.parseInt(usize, std.mem.span(items[i].ptr), 10) catch searchFail("E_USAGE", "invalid --max-expansions", 2); continue; }
+        if (std.mem.eql(u8, arg, "--max-total")) { if (i + 1 >= items.len) searchFail("E_USAGE", "--max-total needs a value", 2); i += 1; max_total = std.fmt.parseInt(usize, std.mem.span(items[i].ptr), 10) catch searchFail("E_USAGE", "invalid --max-total", 2); continue; }
+        if (std.mem.eql(u8, arg, "--top")) { if (i + 1 >= items.len) searchFail("E_USAGE", "--top needs a value", 2); i += 1; top = std.fmt.parseInt(usize, std.mem.span(items[i].ptr), 10) catch searchFail("E_USAGE", "invalid --top", 2); continue; }
+        if (std.mem.eql(u8, arg, "--plugin-lock")) { if (i + 1 >= items.len) searchFail("E_USAGE", "--plugin-lock needs a path", 2); i += 1; plugin_lock = std.mem.span(items[i].ptr); continue; }
+        if (std.mem.startsWith(u8, arg, "--")) searchFail("E_USAGE", "unsupported search synonyms option", 2);
+        if (bundle == null) { bundle = arg; continue; }
+        searchFail("E_USAGE", "unexpected argument", 2);
+    }
+    if (bundle == null or table == null or column == null or query == null or dict_path == null) searchFail("E_USAGE", "usage: holotheca search synonyms <bundle> --table T --column C --query Q --dict <tsv> [--domain D] [--profile ...] [--all-terms] [--max-expansions N] [--max-total N] [--top K]", 2);
+    const profile_id: c_int = if (std.mem.eql(u8, profile, "original")) 0 else if (std.mem.eql(u8, profile, "nfc")) 1 else if (std.mem.eql(u8, profile, "compat")) 2 else searchFail("E_USAGE", "--profile must be original, nfc or compat", 2);
+    const bz = allocSentinel(allocator, bundle.?) orelse searchFail("E_INTERNAL", "out of memory", 1); defer allocator.free(bz);
+    const tz = allocSentinel(allocator, table.?) orelse searchFail("E_INTERNAL", "out of memory", 1); defer allocator.free(tz);
+    const cz = allocSentinel(allocator, column.?) orelse searchFail("E_INTERNAL", "out of memory", 1); defer allocator.free(cz);
+    const qz = allocSentinel(allocator, query.?) orelse searchFail("E_INTERNAL", "out of memory", 1); defer allocator.free(qz);
+    const dz = allocSentinel(allocator, dict_path.?) orelse searchFail("E_INTERNAL", "out of memory", 1); defer allocator.free(dz);
+    const domz = allocSentinel(allocator, domain) orelse searchFail("E_INTERNAL", "out of memory", 1); defer allocator.free(domz);
+    var errbuf: [1024]u8 = undefined;
+    var out_json: ?[*:0]u8 = null;
+    var rc: c_int = 0;
+    if (plugin_lock) |lock| {
+        if (max_per != 16 or max_total != 64) searchFail("E_UNSUPPORTED", "plugin synonym expand uses its fixed limit (max 64 total)", 2);
+        var plugin_storage = ProductPlugin.open(lock, "text_synonym.v1") orelse std.process.exit(5);
+        defer plugin_storage.close();
+        const table_bytes = productReadFile(allocator, dict_path.?, 64 * 1024 * 1024) orelse searchFail("E_SYNONYM", "cannot read synonym table for plugin", 1);
+        defer allocator.free(table_bytes);
+        // The plugin is a raw byte/TSV operator. Normalize both query and
+        // rule term fields under the selected profile before the checked call
+        // so query-side and dictionary-side spellings trigger identically.
+        var norm_query: ?[*]u8 = null;
+        var norm_query_len: usize = 0;
+        defer if (norm_query) |p| holo_synonym_bytes_free(p);
+        var norm_table: ?[*]u8 = null;
+        var norm_table_len: usize = 0;
+        defer if (norm_table) |p| holo_synonym_bytes_free(p);
+        if (profile_id != 0) {
+            if (holo_synonym_normalize_utf8(query.?.ptr, query.?.len, profile_id, &norm_query, &norm_query_len, &errbuf, errbuf.len) != 0)
+                searchFail("E_SYNONYM", std.mem.sliceTo(&errbuf, 0), 1);
+            if (holo_synonym_normalize_tsv(table_bytes.ptr, table_bytes.len, profile_id, &norm_table, &norm_table_len, &errbuf, errbuf.len) != 0)
+                searchFail("E_SYNONYM", std.mem.sliceTo(&errbuf, 0), 1);
+        }
+        const plugin_query: []const u8 = if (norm_query) |p| p[0..norm_query_len] else query.?;
+        const plugin_table: []const u8 = if (norm_table) |p| p[0..norm_table_len] else table_bytes;
+        var args = productBuildPluginArgs(allocator, plugin_query, plugin_table, domain) orelse searchFail("E_INTERNAL", "out of memory building synonym plugin args", 1);
+        defer args.deinit(allocator);
+        var raw_out: ?[*]u8 = null;
+        var raw_len: usize = 0;
+        if (!plugin_storage.call("expand_rules", args.items, &raw_out, &raw_len)) std.process.exit(5);
+        defer if (raw_out) |p| holo_registry_free_response(p);
+        const raw = raw_out orelse searchFail("E_PLUGIN_RESPONSE", "synonym plugin returned no response", 5);
+        if (raw_len < 4) searchFail("E_PLUGIN_RESPONSE", "synonym plugin response is truncated", 5);
+        var syn_sha_buf: [65]u8 = undefined;
+        holo_sha256_hex(table_bytes.ptr, table_bytes.len, &syn_sha_buf);
+        const syn_sha_z = allocSentinel(allocator, &syn_sha_buf) orelse searchFail("E_INTERNAL", "out of memory", 1);
+        defer allocator.free(syn_sha_z);
+        rc = holo_synonyms_terms_search_json(bz.ptr, tz.ptr, cz.ptr, qz.ptr, domz.ptr, raw, raw_len, profile_id,
+            if (all_terms) 1 else 0, 1, syn_sha_z.ptr, @intCast(top), &out_json, &errbuf, errbuf.len);
+    } else {
+        rc = holo_synonyms_search_json(bz.ptr, tz.ptr, cz.ptr, qz.ptr, dz.ptr, domz.ptr, profile_id,
+            if (all_terms) 1 else 0, @intCast(max_per), @intCast(max_total), @intCast(top), &out_json, &errbuf, errbuf.len);
+    }
+    if (rc != 0) { std.debug.print("holotheca: E_SYNONYM: {s}\n", .{std.mem.sliceTo(&errbuf, 0)}); std.process.exit(1); }
+    emitRaw(std.mem.span(out_json.?)); emitRaw("\n"); holo_synonyms_free(out_json);
+    if (!sqlOutputOk()) std.process.exit(1);
+}
+
+fn cmdSearchSources(items: [][:0]const u8) void {
+    const allocator = std.heap.page_allocator;
+    var manifest: ?[]const u8 = null;
+    var query: ?[]const u8 = null;
+    var profile: []const u8 = "original";
+    var dict_path: ?[]const u8 = null;
+    var fuzzy_threshold: c_int = -1;
+    var top: usize = 10;
+    var offset: usize = 0;
+    var page_token: ?[]const u8 = null;
+    var allow_partial = false;
+    var group_by_content = false;
+    var max_handles: usize = 0;
+    var max_steps: i64 = 0;
+    var timeout_ms: i64 = 0;
+    var cache_dir: ?[]const u8 = null;
+    var i: usize = 3;
+    while (i < items.len) : (i += 1) {
+        const arg = std.mem.span(items[i].ptr);
+        if (std.mem.eql(u8, arg, "--query")) {
+            if (i + 1 >= items.len) searchFail("E_USAGE", "--query needs a string", 2);
+            i += 1; query = std.mem.span(items[i].ptr); continue;
+        }
+        if (std.mem.eql(u8, arg, "--profile")) {
+            if (i + 1 >= items.len) searchFail("E_USAGE", "--profile needs original|nfc|compat", 2);
+            i += 1; profile = std.mem.span(items[i].ptr); continue;
+        }
+        if (std.mem.eql(u8, arg, "--dict")) {
+            if (i + 1 >= items.len) searchFail("E_USAGE", "--dict needs a dictionary path", 2);
+            i += 1; dict_path = std.mem.span(items[i].ptr); continue;
+        }
+        if (std.mem.eql(u8, arg, "--fuzzy")) {
+            if (i + 1 >= items.len) searchFail("E_USAGE", "--fuzzy needs 0|1|2", 2);
+            i += 1;
+            const ft = std.fmt.parseInt(c_int, std.mem.span(items[i].ptr), 10) catch
+                searchFail("E_USAGE", "--fuzzy needs 0|1|2", 2);
+            if (ft < 0 or ft > 2) searchFail("E_USAGE", "--fuzzy needs 0|1|2", 2);
+            fuzzy_threshold = ft; continue;
+        }
+        if (std.mem.eql(u8, arg, "--top")) {
+            if (i + 1 >= items.len) searchFail("E_USAGE", "--top needs a positive integer", 2);
+            i += 1; top = std.fmt.parseInt(usize, std.mem.span(items[i].ptr), 10) catch
+                searchFail("E_USAGE", "--top needs a positive integer", 2);
+            if (top == 0) searchFail("E_USAGE", "--top must be positive", 2);
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--offset")) {
+            if (i + 1 >= items.len) searchFail("E_USAGE", "--offset needs a non-negative integer", 2);
+            i += 1; offset = std.fmt.parseInt(usize, std.mem.span(items[i].ptr), 10) catch
+                searchFail("E_USAGE", "--offset needs a non-negative integer", 2);
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--page-token")) {
+            if (i + 1 >= items.len) searchFail("E_USAGE", "--page-token needs a token", 2);
+            i += 1; page_token = std.mem.span(items[i].ptr); continue;
+        }
+        if (std.mem.eql(u8, arg, "--allow-partial")) { allow_partial = true; continue; }
+        if (std.mem.eql(u8, arg, "--group-by-content")) { group_by_content = true; continue; }
+        if (std.mem.eql(u8, arg, "--max-handles")) {
+            if (i + 1 >= items.len) searchFail("E_USAGE", "--max-handles needs an integer", 2);
+            i += 1; max_handles = std.fmt.parseInt(usize, std.mem.span(items[i].ptr), 10) catch
+                searchFail("E_USAGE", "--max-handles needs an integer", 2);
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--max-steps")) {
+            if (i + 1 >= items.len) searchFail("E_USAGE", "--max-steps needs an integer", 2);
+            i += 1; max_steps = std.fmt.parseInt(i64, std.mem.span(items[i].ptr), 10) catch
+                searchFail("E_USAGE", "--max-steps needs an integer", 2);
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--timeout-ms")) {
+            if (i + 1 >= items.len) searchFail("E_USAGE", "--timeout-ms needs a positive integer", 2);
+            i += 1; timeout_ms = std.fmt.parseInt(i64, std.mem.span(items[i].ptr), 10) catch
+                searchFail("E_USAGE", "--timeout-ms needs an integer", 2);
+            if (timeout_ms <= 0) searchFail("E_USAGE", "--timeout-ms must be positive", 2);
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--cache-dir")) {
+            if (i + 1 >= items.len) searchFail("E_USAGE", "--cache-dir needs a directory path", 2);
+            i += 1; cache_dir = std.mem.span(items[i].ptr); continue;
+        }
+        if (std.mem.startsWith(u8, arg, "--")) searchFail("E_USAGE", "unsupported search sources option", 2);
+        if (manifest == null) { manifest = arg; continue; }
+        searchFail("E_USAGE", "unexpected argument", 2);
+    }
+    if (manifest == null or query == null) searchFail("E_USAGE", "usage: holotheca search sources <manifest.json> --query Q [--profile ...] [--dict ...] [--fuzzy 0|1|2] [--top K] [--offset N] [--page-token T] [--allow-partial] [--group-by-content] [--max-handles N] [--max-steps N]", 2);
+    const old_sigint = signal(2, &searchCancelHandler);
+    const old_sigbreak = signal(21, &searchCancelHandler);
+    defer {
+        _ = signal(2, old_sigint);
+        _ = signal(21, old_sigbreak);
+        holo_sources_set_cancel_callback(null, null);
+    }
+    g_search_cancel.store(false, .seq_cst);
+    holo_sources_set_cancel_callback(productSourcesCancel, null);
+    const profile_id: c_int = if (std.mem.eql(u8, profile, "original")) 0
+        else if (std.mem.eql(u8, profile, "nfc")) 1
+        else if (std.mem.eql(u8, profile, "compat")) 2
+        else searchFail("E_USAGE", "--profile must be original, nfc or compat", 2);
+    const manifest_z = allocSentinel(allocator, manifest.?) orelse searchFail("E_INTERNAL", "out of memory", 1);
+    defer allocator.free(manifest_z);
+    const query_z = allocSentinel(allocator, query.?) orelse searchFail("E_INTERNAL", "out of memory", 1);
+    defer allocator.free(query_z);
+    const dict_z: ?[:0]u8 = if (dict_path) |p| (allocSentinel(allocator, p) orelse searchFail("E_INTERNAL", "out of memory", 1)) else null;
+    defer if (dict_z) |p| allocator.free(p);
+    const token_z: ?[:0]u8 = if (page_token) |p| (allocSentinel(allocator, p) orelse searchFail("E_INTERNAL", "out of memory", 1)) else null;
+    defer if (token_z) |p| allocator.free(p);
+    const cache_z: ?[:0]u8 = if (cache_dir) |p| (allocSentinel(allocator, p) orelse searchFail("E_INTERNAL", "out of memory", 1)) else null;
+    defer if (cache_z) |p| allocator.free(p);
+    var errbuf: [1024]u8 = undefined;
+    var out_json: ?[*:0]u8 = null;
+    const rc = if (cache_z) |cz| holo_sources_search_cached_json(manifest_z.ptr, query_z.ptr, profile_id,
+        if (dict_z) |p| p.ptr else null, fuzzy_threshold, @intCast(top), @intCast(offset),
+        if (token_z) |p| p.ptr else null, if (allow_partial) 1 else 0, if (group_by_content) 1 else 0,
+        @intCast(max_handles), @intCast(max_steps), @intCast(timeout_ms), cz.ptr, &out_json, &errbuf, errbuf.len)
+        else holo_sources_search_json(manifest_z.ptr, query_z.ptr, profile_id,
+        if (dict_z) |p| p.ptr else null, fuzzy_threshold, @intCast(top), @intCast(offset),
+        if (token_z) |p| p.ptr else null, if (allow_partial) 1 else 0, if (group_by_content) 1 else 0,
+        @intCast(max_handles), @intCast(max_steps), @intCast(timeout_ms), &out_json, &errbuf, errbuf.len);
+    if (rc != 0) {
+        std.debug.print("holotheca: E_SOURCES: {s}\n", .{std.mem.sliceTo(&errbuf, 0)});
+        std.process.exit(1);
+    }
+    emitRaw(std.mem.span(out_json.?));
+    emitRaw("\n");
+    holo_sources_free(out_json);
+    if (!sqlOutputOk()) std.process.exit(1);
+}
+
+fn cmdSearchText(items: [][:0]const u8) void {
+    const allocator = std.heap.page_allocator;
+    // T01 freeze: holotheca search text <bundle> --table T --column C
+    //   --query Q --rank bm25 [--profile original] [--top K] [--evidence]
+    //   [--all-terms] [--lines]
+    var bundle: ?[]const u8 = null;
+    var table: ?[]const u8 = null;
+    var column: ?[]const u8 = null;
+    var query: ?[]const u8 = null;
+    var rank: ?[]const u8 = null;
+    var profile: []const u8 = "original";
+    var transform: []const u8 = "none";
+    var dict_path: ?[]const u8 = null;
+    var fuzzy_threshold: ?usize = null;
+    var top: usize = 10;
+    var want_evidence = false;
+    var want_lines = false;
+    var all_terms = false;
+    var allow_partial = false;
+    var timeout_ms: u64 = 0;
+    var max_rows: u64 = 0;
+    var i: usize = 3;
+    while (i < items.len) : (i += 1) {
+        const arg = std.mem.span(items[i].ptr);
+        if (std.mem.eql(u8, arg, "--table")) {
+            if (i + 1 >= items.len) searchFail("E_USAGE", "--table needs a table name", 2);
+            i += 1; table = std.mem.span(items[i].ptr);
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--column")) {
+            if (i + 1 >= items.len) searchFail("E_USAGE", "--column needs a column name", 2);
+            i += 1; column = std.mem.span(items[i].ptr);
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--query")) {
+            if (i + 1 >= items.len) searchFail("E_USAGE", "--query needs a query string", 2);
+            i += 1; query = std.mem.span(items[i].ptr);
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--rank")) {
+            if (i + 1 >= items.len) searchFail("E_USAGE", "--rank needs bm25", 2);
+            i += 1; rank = std.mem.span(items[i].ptr);
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--profile")) {
+            if (i + 1 >= items.len) searchFail("E_USAGE", "--profile needs original|nfc|compat", 2);
+            i += 1; profile = std.mem.span(items[i].ptr);
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--transform")) {
+            if (i + 1 >= items.len) searchFail("E_USAGE", "--transform needs none|tradsimpl", 2);
+            i += 1; transform = std.mem.span(items[i].ptr);
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--dict")) {
+            if (i + 1 >= items.len) searchFail("E_USAGE", "--dict needs a local dictionary path", 2);
+            i += 1; dict_path = std.mem.span(items[i].ptr);
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--fuzzy")) {
+            if (i + 1 >= items.len) searchFail("E_USAGE", "--fuzzy needs 0|1|2", 2);
+            i += 1;
+            const ft = std.fmt.parseInt(usize, std.mem.span(items[i].ptr), 10) catch
+                searchFail("E_USAGE", "--fuzzy needs 0|1|2", 2);
+            if (ft > 2) searchFail("E_USAGE", "--fuzzy needs 0|1|2", 2);
+            fuzzy_threshold = ft;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--top")) {
+            if (i + 1 >= items.len) searchFail("E_USAGE", "--top needs a positive integer", 2);
+            i += 1;
+            top = std.fmt.parseInt(usize, std.mem.span(items[i].ptr), 10) catch
+                searchFail("E_USAGE", "--top needs a positive integer", 2);
+            if (top == 0 or top > 1000000) searchFail("E_USAGE", "--top must be between 1 and 1000000", 2);
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--evidence")) { want_evidence = true; continue; }
+        if (std.mem.eql(u8, arg, "--lines")) { want_lines = true; continue; }
+        if (std.mem.eql(u8, arg, "--all-terms")) { all_terms = true; continue; }
+        if (std.mem.eql(u8, arg, "--allow-partial")) { allow_partial = true; continue; }
+        if (std.mem.eql(u8, arg, "--timeout-ms")) {
+            if (i + 1 >= items.len) searchFail("E_USAGE", "--timeout-ms needs a positive integer", 2);
+            i += 1;
+            timeout_ms = std.fmt.parseInt(u64, std.mem.span(items[i].ptr), 10) catch
+                searchFail("E_USAGE", "--timeout-ms needs a positive integer", 2);
+            if (timeout_ms == 0) searchFail("E_USAGE", "--timeout-ms must be positive", 2);
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--max-rows")) {
+            if (i + 1 >= items.len) searchFail("E_USAGE", "--max-rows needs a positive integer", 2);
+            i += 1;
+            max_rows = std.fmt.parseInt(u64, std.mem.span(items[i].ptr), 10) catch
+                searchFail("E_USAGE", "--max-rows needs a positive integer", 2);
+            if (max_rows == 0) searchFail("E_USAGE", "--max-rows must be positive", 2);
+            continue;
+        }
+        if (std.mem.startsWith(u8, arg, "--")) {
+            std.debug.print("holotheca: E_USAGE: unsupported option for search text in T01: {s}\n", .{arg});
+            std.process.exit(2);
+        }
+        if (bundle == null) { bundle = arg; continue; }
+        std.debug.print("holotheca: E_USAGE: unexpected argument: {s}\n", .{arg});
+        std.process.exit(2);
+    }
+    if (bundle == null or table == null or column == null or query == null or rank == null) {
+        std.debug.print("holotheca: E_USAGE: usage: holotheca search text <bundle> --table T --column C --query Q --rank bm25 [--profile original|nfc|compat] [--top K] [--evidence] [--all-terms] [--lines]\n", .{});
+        std.process.exit(2);
+    }
+    if (!std.mem.eql(u8, rank.?, "bm25")) {
+        std.debug.print("holotheca: E_USAGE: T01 only supports --rank bm25\n", .{});
+        std.process.exit(2);
+    }
+    if (allow_partial and want_lines) searchFail("E_USAGE", "--allow-partial requires JSON output (omit --lines)", 2);
+    const profile_id: c_int = if (std.mem.eql(u8, profile, "original")) 0
+        else if (std.mem.eql(u8, profile, "nfc")) 1
+        else if (std.mem.eql(u8, profile, "compat")) 2
+        else searchFail("E_USAGE", "--profile must be original, nfc or compat", 2);
+    const transform_off = std.mem.eql(u8, transform, "none");
+    const transform_on = std.mem.eql(u8, transform, "tradsimpl") or std.mem.eql(u8, transform, "t2s") or
+        std.mem.eql(u8, transform, "s2t") or std.mem.eql(u8, transform, "s2tw") or
+        std.mem.eql(u8, transform, "s2twp") or std.mem.eql(u8, transform, "s2hk");
+    if (!transform_off and !transform_on)
+        searchFail("E_USAGE", "--transform must be none, tradsimpl, t2s, s2t, s2tw, s2twp or s2hk", 2);
+    if (transform_on and dict_path == null) {
+        std.debug.print("holotheca: E_CAPABILITY_UNAVAILABLE: tradsimpl dictionary resource missing (--dict)\n", .{});
+        std.process.exit(3);
+    }
+    const dict_z: ?[:0]u8 = if (transform_on)
+        (allocSentinel(allocator, dict_path.?) orelse searchFail("E_INTERNAL", "out of memory", 1))
+    else null;
+    defer if (dict_z) |p| allocator.free(p);
+    const search_start_ms = GetTickCount64();
+    const old_sigint = signal(2, &searchCancelHandler);
+    const old_sigbreak = signal(21, &searchCancelHandler);
+    defer {
+        _ = signal(2, old_sigint);
+        _ = signal(21, old_sigbreak);
+    }
+    g_search_cancel.store(false, .seq_cst);
+    _ = holo_bundle_io_stats_begin();
+    defer holo_bundle_io_stats_end();
+    var error_buf: [1024]u8 = undefined;
+    const catalog = holo_query_catalog_new() orelse searchFail("E_INTERNAL", "out of memory", 1);
+    defer holo_query_catalog_free(catalog);
+    const dir = allocSentinel(allocator, bundle.?) orelse searchFail("E_INTERNAL", "out of memory", 1);
+    defer allocator.free(dir);
+    if (holo_query_catalog_add_bundle(catalog, null, dir.ptr, &error_buf, error_buf.len) != 0) {
+        std.debug.print("holotheca: E_SOURCE_OFFLINE: {s}\n", .{std.mem.sliceTo(&error_buf, 0)});
+        std.process.exit(4);
+    }
+    // Build the single SQL statement that reuses the executor ranking logic.
+    var sql: std.ArrayList(u8) = .empty;
+    defer sql.deinit(allocator);
+    const app = struct {
+        fn s(list: *std.ArrayList(u8), a: std.mem.Allocator, text: []const u8) bool {
+            list.appendSlice(a, text) catch return false;
+            return true;
+        }
+    }.s;
+    if (!app(&sql, allocator, "SELECT *, BM25(") or !searchAppendSqlIdent(&sql, allocator, column.?)) searchFail("E_INTERNAL", "out of memory building SQL", 1);
+    if (!app(&sql, allocator, ", ") or !searchAppendSqlLiteral(&sql, allocator, query.?)) searchFail("E_INTERNAL", "out of memory building SQL", 1);
+    if (!app(&sql, allocator, ") AS score")) searchFail("E_INTERNAL", "out of memory building SQL", 1);
+    if (fuzzy_threshold) |ft| {
+        var ft_buf: [16]u8 = undefined;
+        const ft_s = std.fmt.bufPrint(&ft_buf, "{d}", .{ft}) catch searchFail("E_INTERNAL", "number formatting failed", 1);
+        if (!app(&sql, allocator, ", FUZZY_DISTANCE(") or !searchAppendSqlIdent(&sql, allocator, column.?) or
+            !app(&sql, allocator, ", ") or !searchAppendSqlLiteral(&sql, allocator, query.?) or
+            !app(&sql, allocator, ", ") or !app(&sql, allocator, ft_s) or !app(&sql, allocator, ") AS fdist")) searchFail("E_INTERNAL", "out of memory building SQL", 1);
+        if (!app(&sql, allocator, " FROM ") or !searchAppendSqlIdent(&sql, allocator, table.?)) searchFail("E_INTERNAL", "out of memory building SQL", 1);
+        if (!app(&sql, allocator, " WHERE MATCH_FUZZY(") or !searchAppendSqlIdent(&sql, allocator, column.?) or
+            !app(&sql, allocator, ", ") or !searchAppendSqlLiteral(&sql, allocator, query.?) or
+            !app(&sql, allocator, ", ") or !app(&sql, allocator, ft_s) or
+            !app(&sql, allocator, ") ORDER BY fdist ASC, ")) searchFail("E_INTERNAL", "out of memory building SQL", 1);
+        if (transform_on) {
+            if (!app(&sql, allocator, "(INSTR(") or !searchAppendSqlIdent(&sql, allocator, column.?) or
+                !app(&sql, allocator, ", ") or !searchAppendSqlLiteral(&sql, allocator, query.?) or
+                !app(&sql, allocator, ") > 0) DESC, ")) searchFail("E_INTERNAL", "out of memory building SQL", 1);
+        }
+        if (!app(&sql, allocator, "score DESC LIMIT ")) searchFail("E_INTERNAL", "out of memory building SQL", 1);
+    } else {
+        if (!app(&sql, allocator, " FROM ") or !searchAppendSqlIdent(&sql, allocator, table.?)) searchFail("E_INTERNAL", "out of memory building SQL", 1);
+        if (!app(&sql, allocator, if (all_terms) " WHERE MATCH(" else " WHERE MATCH_ANY(") or
+            !searchAppendSqlIdent(&sql, allocator, column.?) or !app(&sql, allocator, ", ") or
+            !searchAppendSqlLiteral(&sql, allocator, query.?) or !app(&sql, allocator, ")")) searchFail("E_INTERNAL", "out of memory building SQL", 1);
+        if (transform_on) {
+            if (!app(&sql, allocator, " ORDER BY (INSTR(") or !searchAppendSqlIdent(&sql, allocator, column.?) or
+                !app(&sql, allocator, ", ") or !searchAppendSqlLiteral(&sql, allocator, query.?) or
+                !app(&sql, allocator, ") > 0) DESC, score DESC LIMIT ")) searchFail("E_INTERNAL", "out of memory building SQL", 1);
+        } else {
+            if (!app(&sql, allocator, " ORDER BY score DESC LIMIT ")) searchFail("E_INTERNAL", "out of memory building SQL", 1);
+        }
+    }
+    var lim_buf: [32]u8 = undefined;
+    const lim = std.fmt.bufPrint(&lim_buf, "{d}", .{top + 1}) catch searchFail("E_INTERNAL", "number formatting failed", 1);
+    if (!app(&sql, allocator, lim)) searchFail("E_INTERNAL", "out of memory building SQL", 1);
+    const sql_z = allocSentinel(allocator, sql.items) orelse searchFail("E_INTERNAL", "out of memory", 1);
+    defer allocator.free(sql_z);
+    const qopts = QueryOptionsV2{
+        .base = .{
+            .flags = 2, // HOLO_QUERY_OPEN_EVIDENCE_V2
+            .memory_limit_bytes = 0,
+            .temp_dir = null,
+            .hash_memory_limit_bytes = 0,
+            .text_profile = profile_id,
+            .tradsimpl_dict = if (dict_z) |p| p.ptr else null,
+        },
+        .struct_size = @sizeOf(QueryOptionsV2),
+        .max_scan_rows = @intCast(max_rows),
+    };
+    const cursor = holo_query_open_options_v2(catalog, sql_z.ptr, &qopts, &error_buf, error_buf.len) orelse {
+        const msg = std.mem.sliceTo(&error_buf, 0);
+        if (std.mem.indexOf(u8, msg, "no tokens") != null) {
+            std.debug.print("holotheca: E_NO_TOKENS: {s}\n", .{msg});
+            std.process.exit(1);
+        }
+        if (std.mem.indexOf(u8, msg, "tradsimpl dictionary resource missing") != null) {
+            std.debug.print("holotheca: E_CAPABILITY_UNAVAILABLE: {s}\n", .{msg});
+            std.process.exit(3);
+        }
+        if (std.mem.indexOf(u8, msg, "BM25") != null) {
+            std.debug.print("holotheca: E_UNSUPPORTED_SQL_SHAPE: {s}\n", .{msg});
+            std.process.exit(2);
+        }
+        std.debug.print("holotheca: E_QUERY: {s}\n", .{msg});
+        std.process.exit(1);
+    };
+    defer holo_query_close(cursor);
+    const rowbuf = allocator.alloc(u8, 16 * 1024 * 1024) catch searchFail("E_INTERNAL", "out of memory", 1);
+    defer allocator.free(rowbuf);
+    const SearchSourceView = struct {
+        repo: []const u8,
+        package: []const u8,
+        catalog_sha256: []const u8,
+    };
+    const SearchResultView = struct {
+        row: std.json.Value,
+        source: SearchSourceView,
+        score: std.json.Value,
+    };
+    const SearchResultEvidenceView = struct {
+        row: std.json.Value,
+        source: SearchSourceView,
+        score: std.json.Value,
+        evidence: std.json.Value,
+    };
+    var results: std.ArrayList([]u8) = .empty;
+    defer {
+        for (results.items) |b| allocator.free(b);
+        results.deinit(allocator);
+    }
+    var incomplete_reason: ?[]const u8 = null;
+    while (true) {
+        if (g_search_cancel.load(.seq_cst)) { incomplete_reason = "cancelled"; break; }
+        if (timeout_ms > 0 and GetTickCount64() - search_start_ms >= timeout_ms) { incomplete_reason = "timeout"; break; }
+        const step = holo_query_next(cursor, rowbuf.ptr, rowbuf.len, &error_buf, error_buf.len);
+        if (step < 0) {
+            std.debug.print("holotheca: E_QUERY: {s}\n", .{std.mem.sliceTo(&error_buf, 0)});
+            std.process.exit(1);
+        }
+        if (step == 0) break;
+        const row_len = std.mem.indexOfScalar(u8, rowbuf, 0) orelse rowbuf.len;
+        const parsed = std.json.parseFromSlice(std.json.Value, allocator, rowbuf[0..row_len], .{}) catch
+            searchFail("E_INTERNAL", "query engine produced invalid JSON", 1);
+        defer parsed.deinit();
+        if (parsed.value != .object) searchFail("E_INTERNAL", "query envelope is not an object", 1);
+        const env = parsed.value.object;
+        const row_val = env.get("row") orelse searchFail("E_INTERNAL", "query envelope has no row", 1);
+        const ev_val = env.get("evidence") orelse searchFail("E_INTERNAL", "query envelope has no evidence", 1);
+        if (ev_val != .object) searchFail("E_INTERNAL", "query evidence is not an object", 1);
+        const ev_obj = ev_val.object;
+        const src_val = ev_obj.get("source") orelse searchFail("E_INTERNAL", "evidence has no source", 1);
+        if (src_val != .object) searchFail("E_INTERNAL", "evidence source is not an object", 1);
+        const src_obj = src_val.object;
+        const repo_val = src_obj.get("repo") orelse searchFail("E_INTERNAL", "evidence source has no repo", 1);
+        const pkg_val = src_obj.get("package_id") orelse searchFail("E_INTERNAL", "evidence source has no package_id", 1);
+        const sha_val = src_obj.get("catalog_sha256") orelse searchFail("E_INTERNAL", "evidence source has no catalog_sha256", 1);
+        if (repo_val != .string or pkg_val != .string or sha_val != .string) searchFail("E_INTERNAL", "evidence source fields have wrong types", 1);
+        const score_val = ev_obj.get("score") orelse searchFail("E_INTERNAL", "evidence has no score", 1);
+        const src_view = SearchSourceView{ .repo = repo_val.string, .package = pkg_val.string, .catalog_sha256 = sha_val.string };
+        const out_bytes = if (want_evidence)
+            std.json.Stringify.valueAlloc(allocator, SearchResultEvidenceView{ .row = row_val, .source = src_view, .score = score_val, .evidence = ev_val }, .{}) catch
+                searchFail("E_INTERNAL", "out of memory serializing result", 1)
+        else
+            std.json.Stringify.valueAlloc(allocator, SearchResultView{ .row = row_val, .source = src_view, .score = score_val }, .{}) catch
+                searchFail("E_INTERNAL", "out of memory serializing result", 1);
+        results.append(allocator, out_bytes) catch searchFail("E_INTERNAL", "out of memory collecting results", 1);
+    }
+    if (incomplete_reason == null and holo_query_scan_budget_hit(cursor) != 0) incomplete_reason = "max-rows";
+    const rows_scanned = holo_query_rows_scanned(cursor);
+    if (incomplete_reason) |why| {
+        if (!allow_partial) {
+            std.debug.print("holotheca: E_INCOMPLETE: search ended before completion ({s}); explicit --allow-partial required for partial results\n", .{why});
+            std.process.exit(1);
+        }
+    }
+    const shown = @min(results.items.len, top);
+    const truncated = results.items.len > top;
+    if (want_lines) {
+        for (results.items[0..shown]) |line| {
+            emitRaw(line);
+            emitRaw("\n");
+        }
+        if (!sqlOutputOk()) std.process.exit(1);
+        return;
+    }
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(allocator);
+    if (!app(&out, allocator, "{\"kind\":\"holo.search.text.v1\",\"returned\":")) searchFail("E_INTERNAL", "out of memory", 1);
+    var cnt_buf: [32]u8 = undefined;
+    const cnt = std.fmt.bufPrint(&cnt_buf, "{d}", .{shown}) catch searchFail("E_INTERNAL", "number formatting failed", 1);
+    if (!app(&out, allocator, cnt) or !app(&out, allocator, ",\"truncated\":") or
+        !app(&out, allocator, if (truncated) "true" else "false")) searchFail("E_INTERNAL", "out of memory", 1);
+    var scan_buf: [160]u8 = undefined;
+    const scan_json = std.fmt.bufPrint(&scan_buf, ",\"scan\":{{\"rows_scanned\":{d},\"max_rows\":{d},\"exhausted\":{s}}}", .{
+        rows_scanned, max_rows, if (incomplete_reason != null and std.mem.eql(u8, incomplete_reason.?, "max-rows")) "true" else "false",
+    }) catch searchFail("E_INTERNAL", "number formatting failed", 1);
+    if (!app(&out, allocator, scan_json)) searchFail("E_INTERNAL", "out of memory", 1);
+    if (incomplete_reason) |why| {
+        if (!app(&out, allocator, ",\"partial\":true,\"incomplete_reason\":\"")) searchFail("E_INTERNAL", "out of memory", 1);
+        if (!app(&out, allocator, why) or !app(&out, allocator, "\"")) searchFail("E_INTERNAL", "out of memory", 1);
+    }
+    if (!app(&out, allocator, ",\"results\":[")) searchFail("E_INTERNAL", "out of memory", 1);
+    for (results.items[0..shown], 0..) |line, idx| {
+        if (idx > 0 and !app(&out, allocator, ",")) searchFail("E_INTERNAL", "out of memory", 1);
+        if (!app(&out, allocator, line)) searchFail("E_INTERNAL", "out of memory", 1);
+    }
+    if (!app(&out, allocator, "]}\n")) searchFail("E_INTERNAL", "out of memory", 1);
+    emitRaw(out.items);
+    if (!sqlOutputOk()) std.process.exit(1);
+}
+
 fn cmdSql(items: [][:0]const u8) bool {
     if (items.len < 4) {
         std.debug.print("sql: usage: holotheca sql <store-dir | file.holobundle | file.csv | file.json | file.jsonl | file.zim | file.zimaa> [--store-unified] [--units <dir>] [--lines] [--attach alias=path] [--abort-after N] [--evidence] [--memory-limit BYTES] [--hash-memory-limit BYTES] [--temp-dir DIR] [--zim-driver PATH] \"SELECT ...\"\n", .{});
@@ -2148,6 +3040,9 @@ fn cmdSql(items: [][:0]const u8) bool {
     var zim_search_offset_given = false;
     var backend: ?c_int = null;
     var store_unified = false;
+    var text_profile_id: c_int = 0;
+    var tradsimpl_dict_z: ?[:0]u8 = null;
+    var transform_tradsimpl = false;
     var abort_after: ?usize = null;
     var attaches: std.ArrayList([]const u8) = .empty;
     defer attaches.deinit(allocator);
@@ -2209,6 +3104,46 @@ fn cmdSql(items: [][:0]const u8) bool {
         }
         if (std.mem.eql(u8, items[index], "--evidence")) {
             evidence = true;
+            continue;
+        }
+        if (std.mem.eql(u8, items[index], "--text-profile")) {
+            if (index + 1 >= items.len) {
+                std.debug.print("sql: --text-profile needs original|nfc|compat\n", .{});
+                return false;
+            }
+            index += 1;
+            const tp = std.mem.span(items[index].ptr);
+            if (std.mem.eql(u8, tp, "original")) text_profile_id = 0
+            else if (std.mem.eql(u8, tp, "nfc")) text_profile_id = 1
+            else if (std.mem.eql(u8, tp, "compat")) text_profile_id = 2
+            else {
+                std.debug.print("sql: --text-profile must be original, nfc or compat\n", .{});
+                return false;
+            }
+            continue;
+        }
+        if (std.mem.eql(u8, items[index], "--transform")) {
+            if (index + 1 >= items.len) {
+                std.debug.print("sql: --transform needs none|tradsimpl\n", .{});
+                return false;
+            }
+            index += 1;
+            const tr = std.mem.span(items[index].ptr);
+            if (std.mem.eql(u8, tr, "none")) transform_tradsimpl = false
+            else if (std.mem.eql(u8, tr, "tradsimpl")) transform_tradsimpl = true
+            else {
+                std.debug.print("sql: --transform must be none or tradsimpl\n", .{});
+                return false;
+            }
+            continue;
+        }
+        if (std.mem.eql(u8, items[index], "--dict")) {
+            if (index + 1 >= items.len) {
+                std.debug.print("sql: --dict needs a local dictionary path\n", .{});
+                return false;
+            }
+            index += 1;
+            tradsimpl_dict_z = allocSentinel(allocator, std.mem.span(items[index].ptr)) orelse return false;
             continue;
         }
         if (std.mem.eql(u8, items[index], "--memory-limit")) {
@@ -2464,11 +3399,17 @@ fn cmdSql(items: [][:0]const u8) bool {
                 return false;
             }
         }
+        if (transform_tradsimpl and tradsimpl_dict_z == null) {
+            std.debug.print("sql: tradsimpl dictionary resource missing (--dict)\n", .{});
+            return false;
+        }
         const qopts = QueryOptions{
             .flags = if (evidence) 1 else 0,
             .memory_limit_bytes = memory_limit orelse 0,
             .temp_dir = if (temp_sentinel) |p| p.ptr else null,
             .hash_memory_limit_bytes = hash_memory_limit orelse 0,
+            .text_profile = text_profile_id,
+            .tradsimpl_dict = if (transform_tradsimpl and tradsimpl_dict_z != null) tradsimpl_dict_z.?.ptr else null,
         };
         const cursor = holo_query_open_options(catalog, statement.?.ptr, &qopts, &error_buf, error_buf.len) orelse {
             std.debug.print("sql: {s}\n", .{std.mem.sliceTo(&error_buf, 0)});
@@ -3487,6 +4428,117 @@ fn call(registry: ?*anyopaque, index: c_int, op: []const u8, args: []const u8) b
         }
         holo_registry_free_response(value);
     }
+    return true;
+}
+
+fn cmdPluginCall(items: []const [:0]const u8) bool {
+    const allocator = std.heap.page_allocator;
+    const multi = std.mem.eql(u8, std.mem.span(items[1].ptr), "plugin-multi-call");
+    const no_probe = std.mem.eql(u8, std.mem.span(items[1].ptr), "plugin-call-noprobe");
+    const min_items: usize = if (multi) 6 else 5;
+    if (items.len < min_items) {
+        std.debug.print("usage: holotheca plugin-call <plugin.dll|plugins.lock> <capability> <op> [hex-args]\n", .{});
+        return false;
+    }
+    var source_z: ?[:0]u8 = null;
+    defer if (source_z) |p| allocator.free(p);
+    if (!multi) source_z = allocSentinel(allocator, std.mem.span(items[2].ptr)) orelse return false;
+    const cap_index: usize = if (multi) 2 else 3;
+    const op_index: usize = if (multi) 3 else 4;
+    const arg_index: usize = if (multi) 4 else 5;
+    const cap_z = allocSentinel(allocator, std.mem.span(items[cap_index].ptr)) orelse return false;
+    defer allocator.free(cap_z);
+    const op_z = allocSentinel(allocator, std.mem.span(items[op_index].ptr)) orelse return false;
+    defer allocator.free(op_z);
+    var args: []u8 = &[_]u8{};
+    if (items.len > arg_index) {
+        const hex = std.mem.span(items[arg_index].ptr);
+        if (hex.len > 0 and hex[0] == '@') {
+            const path_z = allocSentinel(allocator, hex[1..]) orelse return false;
+            defer allocator.free(path_z);
+            const handle = holo_fopen(path_z.ptr, "rb") orelse {
+                std.debug.print("plugin-call: cannot open args file {s}\n", .{path_z});
+                return false;
+            };
+            defer _ = fclose(handle);
+            if (fseek(handle, 0, 2) != 0) return false;
+            const size = ftell(handle);
+            if (size < 0 or size > 64 * 1024 * 1024) return false;
+            if (fseek(handle, 0, 0) != 0) return false;
+            args = allocator.alloc(u8, @intCast(size)) catch return false;
+            if (args.len > 0 and fread(args.ptr, 1, args.len, handle) != args.len) return false;
+        } else {
+            if (hex.len % 2 != 0) return false;
+            args = allocator.alloc(u8, hex.len / 2) catch return false;
+            var k: usize = 0;
+            while (k < args.len) : (k += 1) {
+                const hi = std.fmt.charToDigit(hex[2 * k], 16) catch return false;
+                const lo = std.fmt.charToDigit(hex[2 * k + 1], 16) catch return false;
+                args[k] = (hi << 4) | lo;
+            }
+        }
+    }
+    defer if (args.len > 0) allocator.free(args);
+    const registry = holo_registry_new() orelse return false;
+    defer holo_registry_free(registry);
+    var error_buf: [1024]u8 = undefined;
+    if (multi) {
+        for (items[5..]) |src_item| {
+            const pz = allocSentinel(allocator, std.mem.span(src_item.ptr)) orelse return false;
+            defer allocator.free(pz);
+            if (!loadSource(registry, pz)) return false;
+        }
+        const loaded = holo_registry_count(registry);
+        var pi: c_int = 0;
+        while (pi < loaded) : (pi += 1) {
+            if (holo_registry_probe(registry, pi, &error_buf, error_buf.len) != 0) {
+                std.debug.print("plugin-multi-call probe failed index {d}: {s}\n", .{ pi, std.mem.sliceTo(&error_buf, 0) });
+                return false;
+            }
+        }
+    } else {
+        if (!loadSource(registry, source_z.?)) return false;
+        if (!no_probe) {
+            const prc = holo_registry_probe(registry, 0, &error_buf, error_buf.len);
+            if (prc != 0) {
+                std.debug.print("plugin-call probe failed: {s}\n", .{std.mem.sliceTo(&error_buf, 0)});
+                return false;
+            }
+        }
+    }
+    var selected: c_int = 0;
+    if (!no_probe) {
+        selected = holo_registry_select(registry, cap_z.ptr, &error_buf, error_buf.len);
+        if (selected < 0) {
+            std.debug.print("plugin-call select failed: {s}\n", .{std.mem.sliceTo(&error_buf, 0)});
+            return false;
+        }
+    }
+    var out: ?[*]u8 = null;
+    var out_len: usize = 0;
+    const crc = holo_registry_call_checked(registry, selected, op_z.ptr, cap_z.ptr,
+        if (args.len == 0) null else args.ptr, args.len, &out, &out_len, &error_buf, error_buf.len);
+    if (crc != 0) {
+        std.debug.print("plugin-call op failed ({d}): {s}\n", .{ crc, std.mem.sliceTo(&error_buf, 0) });
+        return false;
+    }
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(allocator);
+    text.appendSlice(allocator, "{\"selected\":") catch return false;
+    var num: [32]u8 = undefined;
+    text.appendSlice(allocator, std.fmt.bufPrint(&num, "{d}", .{selected}) catch return false) catch return false;
+    text.appendSlice(allocator, ",\"len\":") catch return false;
+    text.appendSlice(allocator, std.fmt.bufPrint(&num, "{d}", .{out_len}) catch return false) catch return false;
+    text.appendSlice(allocator, ",\"hex\":\"") catch return false;
+    if (out) |raw| {
+        var j: usize = 0;
+        while (j < out_len) : (j += 1) {
+            text.appendSlice(allocator, std.fmt.bufPrint(&num, "{x:0>2}", .{raw[j]}) catch return false) catch return false;
+        }
+    }
+    text.appendSlice(allocator, "\"}\n") catch return false;
+    emitRaw(text.items);
+    if (out) |raw| holo_registry_free_response(raw);
     return true;
 }
 
@@ -5012,6 +6064,30 @@ pub fn main(init: std.process.Init) !void {
         }
         return;
     }
+    if (std.mem.eql(u8, command, "search")) {
+        if (items.len >= 3 and std.mem.eql(u8, std.mem.span(items[2].ptr), "semantic")) {
+            cmdSearchSemantic(items);
+            return;
+        }
+        if (items.len >= 3 and std.mem.eql(u8, std.mem.span(items[2].ptr), "pinyin")) {
+            cmdSearchPinyin(items);
+            return;
+        }
+        if (items.len >= 3 and std.mem.eql(u8, std.mem.span(items[2].ptr), "synonyms")) {
+            cmdSearchSynonyms(items);
+            return;
+        }
+        if (items.len >= 3 and std.mem.eql(u8, std.mem.span(items[2].ptr), "sources")) {
+            cmdSearchSources(items);
+            return;
+        }
+        if (items.len >= 3 and std.mem.eql(u8, std.mem.span(items[2].ptr), "text")) {
+            cmdSearchText(items);
+            return;
+        }
+        std.debug.print("holotheca: E_USAGE: usage: holotheca search text <bundle> --table T --column C --query Q --rank bm25 [--profile original|nfc|compat] [--top K] [--evidence] [--all-terms]\n", .{});
+        std.process.exit(2);
+    }
     const ok = if (std.mem.eql(u8, command, "demo"))
         cmdDemo(items)
     else if (std.mem.eql(u8, command, "unit"))
@@ -5062,6 +6138,12 @@ pub fn main(init: std.process.Init) !void {
         cmdAlign(items)
     else if (std.mem.eql(u8, command, "sql"))
         cmdSql(items)
+    else if (std.mem.eql(u8, command, "plugin-call"))
+        cmdPluginCall(items)
+    else if (std.mem.eql(u8, command, "plugin-multi-call"))
+        cmdPluginCall(items)
+    else if (std.mem.eql(u8, command, "plugin-call-noprobe"))
+        cmdPluginCall(items)
     else if (std.mem.eql(u8, command, "store-edge-prop"))
         cmdStoreEdgeProp(items)
     else if (std.mem.eql(u8, command, "store-text-index"))
